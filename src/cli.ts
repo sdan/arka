@@ -5,15 +5,17 @@ import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { createInterface } from "node:readline/promises";
+import { loadRunConfig, loadSuiteConfig, THINKING_LEVELS, type ThinkingLevel } from "./config.ts";
 import { type HarnessConfig, runHarness } from "./harness.ts";
 import { DEFAULT_LIMITS, resolveRunLimits } from "./limits.ts";
-import { resolveModel } from "./model.ts";
+import { resolveModels } from "./model.ts";
+import { regenerateReportFromDir } from "./report.ts";
+import { runSuite } from "./suite.ts";
 import { workspaceStateDir } from "./state.ts";
 import { foregroundArgs, labelArkaPane, launchInTmux } from "./tmux.ts";
 import { getExaApiKey, loadAgentEnv } from "./credentials.ts";
+import { RunControl } from "./control.ts";
 import { formatRunResult } from "./run-result.ts";
-import { type OperatorSessionRequest, runOperatorSession } from "./dropin.ts";
-import { Steering } from "./steering.ts";
 
 const USAGE = `arka: agent harness for Pi (timed agent generations with notebook handoffs)
 
@@ -22,10 +24,14 @@ usage: arka                              open the dashboard
        arka "<task>"                     run in the current directory
        arka -w DIR "<task>"              run in DIR
        arka --task-file TASK.md          run a task from a file
+       arka --config run.yaml            run from a YAML config (CLI flags override YAML)
+       arka suite experiment.yaml        run a YAML experiment suite (results.jsonl + summary.md + report.html)
+       arka report DIR                   regenerate summary.md and report.html for a suite or state directory
 
 Runs start detached in a new tmux session; Arka prints the command to attach.
 
-      --foreground         run in this terminal instead of starting tmux
+      --config FILE        YAML config for a single run (CLI flags override file values)
+      --foreground         run in this terminal instead of starting tmux (for suites: headless child processes)
       --task TEXT          explicit task text (also accepted as a quoted argument)
       --task-file FILE     read the task from a file
   -w, --workspace DIR      shared workspace for every generation, edited in place (default: cwd)
@@ -34,12 +40,22 @@ Runs start detached in a new tmux session; Arka prints the command to attach.
       --grader-dir DIR     trusted check files, mounted read-only for checks only
   -m, --model ID           provider/id from Pi's registry, or the served name with --base-url
       --base-url URL       OpenAI-compatible server, e.g. http://127.0.0.1:8001/v1
-      --api-key KEY        key for --base-url (default: none)
+      --api-key KEY        key for --base-url (default: ARKA_API_KEY env or none)
       --context N          context window for --base-url models (default: 131072)
+      --vision             enable image input for --base-url models (Pi registry models already know)
       --thinking LEVEL     off|minimal|low|medium|high|xhigh|max (default: Pi settings)
                            (max uses the highest level supported by the selected model)
       --check CMD          grader run in the workspace after each generation, exit 0 = solved
                            (keep the grader's files outside the workspace: the agent can edit them)
+      --judge-model ID     separate LLM judge (provider/id, or served name with --judge-base-url);
+                           when set alongside --check, requires both check exit 0 and judge acceptance
+      --judge-base-url URL OpenAI-compatible server for the judge model
+      --judge-api-key KEY  key for --judge-base-url (default: ARKA_JUDGE_API_KEY env or none)
+      --judge-context N    context window for --judge-base-url (default: 131072)
+      --judge-vision       enable image input for --judge-base-url models
+      --judge-thinking LVL thinking level for the judge model
+      --judge-prompt TEXT  additional acceptance criteria / rubric for the LLM judge
+      --judge-prompt-file  read additional judge criteria from a file
       --codemode           add Pi's codemode tool: scripts that batch and filter tool calls (off by default)
       --web-search         enable advanced web search; uses Arka's saved key or EXA_API_KEY
       --skills DIR         additional skills alongside built-in PRO-LONG: <name>/SKILL.md directories
@@ -48,34 +64,52 @@ Runs start detached in a new tmux session; Arka prints the command to attach.
       --total-minutes N    override invocation time budget (default: 360)
       --max-generations N  override new generations this invocation (default: 4)
 
+Suite options (with \`arka suite experiment.yaml\`):
+      --concurrency N      override max parallel trials
+      --output DIR         override suite output directory
+      --filter REGEX       only run trials whose ID or name matches REGEX
+      --dry-run            validate and print expanded trials without launching
+
 Tools require Linux bubblewrap; sandbox setup failures stop the run. Host credentials are not inherited.
 State lives outside the workspace. Re-running the same workspace continues its lineage.`;
-
-// Pi clamps a requested thinking level to the selected model's supported levels.
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 const { values: flags, positionals } = parseArgs({
 	allowPositionals: true,
 	options: {
+		config: { type: "string" },
 		workspace: { type: "string", short: "w" },
-		foreground: { type: "boolean", default: false },
+		foreground: { type: "boolean" },
 		task: { type: "string" },
 		"state-dir": { type: "string" },
-		"sandbox-network": { type: "string", default: "none" },
+		"sandbox-network": { type: "string" },
 		"grader-dir": { type: "string" },
 		model: { type: "string", short: "m" },
 		"base-url": { type: "string" },
 		"api-key": { type: "string" },
-		context: { type: "string", default: "131072" },
+		context: { type: "string" },
+		vision: { type: "boolean" },
 		thinking: { type: "string" },
 		check: { type: "string" },
-		codemode: { type: "boolean", default: false },
-		"web-search": { type: "boolean", default: false },
+		"judge-model": { type: "string" },
+		"judge-base-url": { type: "string" },
+		"judge-api-key": { type: "string" },
+		"judge-context": { type: "string" },
+		"judge-vision": { type: "boolean" },
+		"judge-thinking": { type: "string" },
+		"judge-prompt": { type: "string" },
+		"judge-prompt-file": { type: "string" },
+		codemode: { type: "boolean" },
+		"web-search": { type: "boolean" },
 		skills: { type: "string" },
 		"task-file": { type: "string" },
 		"gen-minutes": { type: "string" },
 		"total-minutes": { type: "string" },
 		"max-generations": { type: "string" },
+		// Suite options
+		concurrency: { type: "string" },
+		output: { type: "string" },
+		filter: { type: "string" },
+		"dry-run": { type: "boolean", default: false },
 		help: { type: "boolean", short: "h" },
 	},
 });
@@ -84,7 +118,69 @@ if (flags.help) {
 	console.log(USAGE);
 	process.exit(0);
 }
-const explicitUi = positionals.length === 1 && positionals[0] === "ui" && flags.task === undefined && !flags["task-file"];
+
+// Subcommand: `arka suite <experiment.yaml>`
+if (positionals[0] === "suite" && flags.task === undefined && !flags["task-file"] && !flags.config) {
+	const suiteFile = positionals[1];
+	if (!suiteFile) {
+		console.error("usage: arka suite <experiment.yaml> [--concurrency N] [--output DIR] [--foreground] [--filter REGEX] [--dry-run]");
+		process.exit(2);
+	}
+	const concurrency = flags.concurrency !== undefined ? Number(flags.concurrency) : undefined;
+	if (concurrency !== undefined && (!Number.isSafeInteger(concurrency) || concurrency < 1)) {
+		throw new Error("--concurrency must be a positive integer");
+	}
+	const filter = flags.filter ? new RegExp(flags.filter) : undefined;
+	const suite = loadSuiteConfig(suiteFile, {
+		concurrency,
+		outputDir: flags.output,
+		mode: flags.foreground ? "headless" : undefined,
+		filter,
+	});
+	if (flags["dry-run"]) {
+		console.log(`Suite: ${suite.name} (${suite.trials.length} trial(s), concurrency=${suite.concurrency}, mode=${suite.mode})`);
+		console.log(`Output: ${suite.outputDir}`);
+		for (const trial of suite.trials) {
+			const judge = trial.judgeModel ? ` judge=${trial.judgeModel}` : trial.judgePrompt ? " judge=rubric" : "";
+			const check = trial.check ? ` check=${JSON.stringify(trial.check)}` : "";
+			console.log(`  - ${trial.id}: model=${trial.model ?? "(default)"}${judge}${check} workspace=${trial.workspace}${trial.copyWorkspace ? " (copy)" : " (in-place)"}`);
+		}
+		process.exit(0);
+	}
+	const suiteAbort = new AbortController();
+	const onSuiteSignal = () => {
+		if (suiteAbort.signal.aborted) process.exit(130);
+		console.error("\n[suite] stopping active trials gracefully (Ctrl-C again to kill)…");
+		suiteAbort.abort();
+	};
+	process.on("SIGINT", onSuiteSignal);
+	process.on("SIGTERM", onSuiteSignal);
+	console.log(`[suite] ${suite.name}: ${suite.trials.length} trial(s), concurrency=${suite.concurrency}, mode=${suite.mode}`);
+	console.log(`[suite] output: ${suite.outputDir}`);
+	if (suite.mode === "tmux") console.log("[suite] monitor live in another terminal with: arka");
+	const summary = await runSuite(suite, { signal: suiteAbort.signal });
+	const passed = summary.results.filter((r) => r.success).length;
+	console.log(`\n[suite] done: ${passed}/${summary.results.length} passed`);
+	console.log(`  summary: ${summary.summaryPath}`);
+	console.log(`  report:  ${summary.htmlPath}`);
+	console.log(`  results: ${summary.resultsPath}`);
+	process.exit(summary.results.length === suite.trials.length && passed === summary.results.length ? 0 : 1);
+}
+
+// Subcommand: `arka report <dir>`
+if (positionals[0] === "report" && flags.task === undefined && !flags["task-file"] && !flags.config) {
+	const dir = positionals[1];
+	if (!dir) {
+		console.error("usage: arka report <suite-or-state-dir>");
+		process.exit(2);
+	}
+	const regenerated = regenerateReportFromDir(dir);
+	console.log(`summary: ${regenerated.summaryPath}`);
+	console.log(`report:  ${regenerated.htmlPath}`);
+	process.exit(0);
+}
+
+const explicitUi = positionals.length === 1 && positionals[0] === "ui" && flags.task === undefined && !flags["task-file"] && !flags.config;
 if (explicitUi || (process.argv.length === 2 && process.stdin.isTTY && process.stdout.isTTY)) {
 	if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Arka's dashboard needs a terminal. Pass a task for command-line runs.");
 	const { openArkaTui } = await import("./tui.ts");
@@ -92,46 +188,114 @@ if (explicitUi || (process.argv.length === 2 && process.stdin.isTTY && process.s
 	process.exit(0);
 }
 
-let task = flags.task ?? (flags["task-file"] ? readFileSync(flags["task-file"], "utf8") : positionals.join(" "));
-if (!task.trim() && process.stdin.isTTY && process.stdout.isTTY && !flags["task-file"] && flags.task === undefined) {
+const fileCfg = flags.config ? loadRunConfig(flags.config) : undefined;
+const foreground = flags.foreground ?? fileCfg?.foreground ?? false;
+
+let task = flags.task
+	?? (flags["task-file"] ? readFileSync(flags["task-file"], "utf8") : undefined)
+	?? (positionals.length ? positionals.join(" ") : undefined)
+	?? fileCfg?.task
+	?? "";
+if (!task.trim() && process.stdin.isTTY && process.stdout.isTTY && !flags["task-file"] && flags.task === undefined && !flags.config) {
 	const input = createInterface({ input: process.stdin, output: process.stdout });
 	try { task = (await input.question("Task: ")).trim(); } finally { input.close(); }
 }
 if (!task.trim()) {
 	console.log(USAGE);
-	process.exit(flags["task-file"] || flags.task !== undefined ? 2 : 0);
+	process.exit(flags["task-file"] || flags.task !== undefined || flags.config ? 2 : 0);
 }
-const thinking = flags.thinking as (typeof THINKING_LEVELS)[number] | undefined;
-if (thinking && !THINKING_LEVELS.includes(thinking)) throw new Error(`--thinking must be one of ${THINKING_LEVELS.join("|")}`);
 
+const thinking = (flags.thinking ?? fileCfg?.thinking) as ThinkingLevel | undefined;
+if (thinking && !THINKING_LEVELS.includes(thinking)) throw new Error(`--thinking must be one of ${THINKING_LEVELS.join("|")}`);
+const judgeThinking = (flags["judge-thinking"] ?? fileCfg?.judgeThinking) as ThinkingLevel | undefined;
+if (judgeThinking && !THINKING_LEVELS.includes(judgeThinking)) throw new Error(`--judge-thinking must be one of ${THINKING_LEVELS.join("|")}`);
+
+const parseContext = (raw: string | undefined, fallback: number, name: string) => {
+	const value = raw !== undefined ? Number(raw) : fallback;
+	if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
+	return value;
+};
+const contextWindow = parseContext(flags.context, fileCfg?.context ?? 131_072, "--context");
+const judgeContextWindow = parseContext(flags["judge-context"], fileCfg?.judgeContext ?? 131_072, "--judge-context");
+
+const optStr = (v: string | number | undefined) => v === undefined ? undefined : String(v);
 const limits = resolveRunLimits(DEFAULT_LIMITS, {
-	minutesPerGeneration: flags["gen-minutes"],
-	totalMinutes: flags["total-minutes"],
-	maxGenerations: flags["max-generations"],
+	minutesPerGeneration: flags["gen-minutes"] ?? optStr(fileCfg?.genMinutes),
+	totalMinutes: flags["total-minutes"] ?? optStr(fileCfg?.totalMinutes),
+	maxGenerations: flags["max-generations"] ?? optStr(fileCfg?.maxGenerations),
 });
-const checkCommand = flags.check;
-const graderDir = flags["grader-dir"];
-const workspace = resolve(flags.workspace ?? process.cwd());
+const checkCommand = flags.check ?? fileCfg?.check;
+const graderDir = flags["grader-dir"] ? resolve(flags["grader-dir"]) : fileCfg?.graderDir;
+const workspace = flags.workspace ? resolve(flags.workspace) : (fileCfg?.workspace ?? resolve(process.cwd()));
 if (!statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`Workspace does not exist: ${workspace}`);
-const network = flags["sandbox-network"];
+const network = flags["sandbox-network"] ?? fileCfg?.sandboxNetwork ?? "none";
 if (network !== "none" && network !== "host") throw new Error("--sandbox-network must be none or host");
 
-const exaApiKey = flags["web-search"] ? getExaApiKey() : undefined;
-if (flags["web-search"] && !exaApiKey) throw new Error("Advanced web search needs a key in ~/.config/arka/exa-api-key or EXA_API_KEY.");
-const skillsDir = flags.skills ? resolve(flags.skills) : undefined;
+const webSearch = flags["web-search"] ?? fileCfg?.webSearch ?? false;
+const exaApiKey = webSearch ? getExaApiKey() : undefined;
+if (webSearch && !exaApiKey) throw new Error("Advanced web search needs a key in ~/.config/arka/exa-api-key or EXA_API_KEY.");
+const skillsDir = flags.skills ? resolve(flags.skills) : fileCfg?.skills;
 if (skillsDir && !statSync(skillsDir, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`--skills: not a directory: ${skillsDir}`);
 
-if (!flags.foreground) {
+const modelName = flags.model ?? fileCfg?.model;
+const baseUrl = flags["base-url"] ?? fileCfg?.baseUrl;
+const vision = flags.vision ?? fileCfg?.vision ?? false;
+const codemode = flags.codemode ?? fileCfg?.codemode ?? false;
+const judgeModelName = flags["judge-model"] ?? fileCfg?.judgeModel;
+const judgeBaseUrl = flags["judge-base-url"] ?? fileCfg?.judgeBaseUrl;
+const judgeVision = flags["judge-vision"] ?? fileCfg?.judgeVision ?? false;
+const judgePrompt = flags["judge-prompt"]
+	?? (flags["judge-prompt-file"] ? readFileSync(flags["judge-prompt-file"], "utf8") : undefined)
+	?? fileCfg?.judgePrompt;
+const explicitStateDir = flags["state-dir"] ? resolve(flags["state-dir"]) : fileCfg?.stateDir;
+
+const apiKey = flags["api-key"] ?? fileCfg?.apiKey ?? process.env.ARKA_API_KEY;
+const judgeApiKey = flags["judge-api-key"] ?? fileCfg?.judgeApiKey ?? process.env.ARKA_JUDGE_API_KEY;
+
+if (!foreground) {
+	const launchEnv: NodeJS.ProcessEnv = { ...process.env };
+	if (apiKey !== undefined) launchEnv.ARKA_API_KEY = apiKey;
+	if (judgeApiKey !== undefined) launchEnv.ARKA_JUDGE_API_KEY = judgeApiKey;
+	const mergedFlags: Record<string, string | boolean | undefined> = {
+		workspace,
+		"state-dir": explicitStateDir,
+		"sandbox-network": network,
+		"grader-dir": graderDir,
+		model: modelName,
+		"base-url": baseUrl,
+		context: String(contextWindow),
+		vision,
+		thinking,
+		check: checkCommand,
+		"judge-model": judgeModelName,
+		"judge-base-url": judgeBaseUrl,
+		"judge-context": String(judgeContextWindow),
+		"judge-vision": judgeVision,
+		"judge-thinking": judgeThinking,
+		"judge-prompt": judgePrompt,
+		codemode,
+		"web-search": webSearch,
+		skills: skillsDir,
+		"gen-minutes": String(limits.minutesPerGeneration),
+		"total-minutes": String(limits.totalMinutes),
+		"max-generations": String(limits.maxGenerations),
+	};
 	const name = launchInTmux({
 		label: basename(workspace), cwd: process.cwd(),
-		argv: [fileURLToPath(import.meta.url), ...foregroundArgs({ ...flags, workspace }, task)],
+		argv: [fileURLToPath(import.meta.url), ...foregroundArgs(mergedFlags, task)],
+		env: launchEnv,
 	});
 	console.log(`Created tmux session: ${name}`);
-	console.log(`Watch: tmux attach -t ${name}`);
-	console.log("Detach and keep running: Ctrl-b, then d. Stop from the attached session: Ctrl-C.");
-	console.log("Finished output stays in tmux. This confirms launch; check the pane for progress or startup errors.");
+	console.log(`Attach (live Pi TUI): tmux attach -t ${name}`);
+	console.log("Detach and keep running: /detach or Ctrl-b, then d. Stop gracefully: /quit or Ctrl-D.");
+	console.log("Finished output stays in tmux. This confirms launch; attach or check the dashboard for progress.");
 	process.exit(0);
 }
+
+// Keep API keys and search keys strictly in host closures, never leaked via process.env.
+delete process.env.EXA_API_KEY;
+delete process.env.ARKA_API_KEY;
+delete process.env.ARKA_JUDGE_API_KEY;
 
 // Every log line starts with the local time, so the pane reads as a log and a slow step is visibly in progress.
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -140,69 +304,83 @@ const log = (line: string) => {
 	console.error(`${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())} ${line}`);
 };
 const userTask = task;
-// Shown by the dashboard's run list (no-op outside tmux).
-labelArkaPane({ workspace, task: userTask, maxGenerations: limits.maxGenerations });
+const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 // Keys you chose to give the agent. Tell it the names; the values are only in its environment.
 const agentEnv = loadAgentEnv();
 const keyNames = Object.keys(agentEnv);
 if (keyNames.length) task = `${task}\n\nAPI keys available to your commands as environment variables: ${keyNames.join(", ")}.`;
-// Keep the search key in the host-side tool closure, outside the agent's tool environment.
-delete process.env.EXA_API_KEY;
 
-// First Ctrl-C: let the current generation write its handoff, then stop. Second: exit now.
+// First stop request: let the current generation write its handoff, then stop. Second: exit now.
 const interrupt = new AbortController();
-process.on("SIGINT", () => {
-	if (interrupt.signal.aborted) process.exit(130);
-	console.error("");
-	log("[arka] stopping after this generation's handoff (Ctrl-C again to kill)");
+let control: RunControl | undefined;
+const requestStop = (force = false) => {
+	if (force || interrupt.signal.aborted) {
+		try { control?.close(); } catch {}
+		process.exit(130);
+	}
+	if (!interactive) {
+		console.error("");
+		log("[arka] stopping after this generation's handoff (Ctrl-C again to kill)");
+	}
 	interrupt.abort();
-});
+};
+process.on("SIGINT", () => requestStop(false));
 
-// Each line typed into this pane steers the agent. `terminal: false` leaves the terminal in its normal line mode:
-// the kernel echoes and edits the line, and Ctrl-C still sends SIGINT to the handler above.
-const steering = new Steering(log);
-const typed = process.stdin.isTTY ? createInterface({ input: process.stdin, terminal: false }).on("line", (line) => steering.send(line)) : undefined;
-// `/in`: Pi's chat screen takes this terminal until the operator leaves, so stop reading it here meanwhile.
-const operatorSession = typed && (async (request: OperatorSessionRequest) => {
-	typed.pause();
-	try { return await runOperatorSession(request); }
-	finally { typed.resume(); }
+const stateDir = explicitStateDir ?? workspaceStateDir(workspace);
+control = new RunControl({
+	log: interactive ? undefined : log,
+	onStop: requestStop,
+	status: { workspace, stateDir, maxGenerations: limits.maxGenerations, task: userTask },
 });
+const controlSocket = await control.listen();
+// Shown by the dashboard's run list (no-op outside tmux).
+labelArkaPane({ workspace, controlSocket, task: userTask, maxGenerations: limits.maxGenerations });
 
-const stateDir = flags["state-dir"] ? resolve(flags["state-dir"]) : workspaceStateDir(workspace);
+const resolvedModels = await resolveModels(
+	{ model: modelName, baseUrl, apiKey, contextWindow, vision },
+	judgeModelName || judgeBaseUrl
+		? { model: judgeModelName, baseUrl: judgeBaseUrl, apiKey: judgeApiKey, contextWindow: judgeContextWindow, vision: judgeVision }
+		: undefined,
+);
+
 const config: HarnessConfig = {
 	task,
 	workspace,
 	stateDir,
-	sandbox: { network, graderDir: graderDir ? resolve(graderDir) : undefined, env: agentEnv },
-	...(await resolveModel({
-		model: flags.model,
-		baseUrl: flags["base-url"],
-		apiKey: flags["api-key"],
-		contextWindow: Number(flags.context),
-	})),
+	sandbox: { network, graderDir, env: agentEnv },
+	...resolvedModels,
 	thinkingLevel: thinking,
+	judgeThinkingLevel: judgeThinking,
+	judgePrompt,
 	generationMs: limits.minutesPerGeneration * 60_000,
 	totalMs: limits.totalMinutes * 60_000,
 	maxGenerations: limits.maxGenerations,
 	handoffMs: 5 * 60_000,
 	checkCommand,
-	codemode: flags.codemode,
+	codemode,
 	exaApiKey,
 	skillsDir,
 	signal: interrupt.signal,
-	log,
+	log: interactive ? () => {} : log,
 	onGeneration: (generation) => labelArkaPane({ generation }),
-	steering,
-	operatorSession,
+	control,
+	interactive,
+	onStop: requestStop,
 };
 
-log(`[arka] workspace=${workspace}`);
-log(`[arka] agent keys: ${keyNames.join(", ") || "none"}`);
-log(`[arka] up to ${limits.maxGenerations} generations; ${limits.minutesPerGeneration} min each; ${limits.totalMinutes} min budget; check: ${checkCommand ? "configured" : "none"}`);
-if (process.stdin.isTTY) log("[arka] to steer the agent, type a message here and press Enter; /in opens the conversation in Pi's chat screen");
-const result = await runHarness(config);
-const undelivered = steering.take();
+if (!interactive) {
+	log(`[arka] workspace=${workspace}`);
+	log(`[arka] agent keys: ${keyNames.join(", ") || "none"}`);
+	const judgeNote = judgeModelName ? `; judge: ${judgeModelName}` : judgePrompt ? "; judge: rubric" : "";
+	log(`[arka] up to ${limits.maxGenerations} generations; ${limits.minutesPerGeneration} min each; ${limits.totalMinutes} min budget; check: ${checkCommand ? "configured" : "none"}${judgeNote}`);
+}
+let result;
+try {
+	result = await runHarness(config);
+} finally {
+	control.close();
+}
+const undelivered = control.take();
 if (undelivered) log(`[arka] not delivered, the run ended first: ${undelivered.replace(/\s+/g, " ")}`);
 labelArkaPane({ outcome: result.stopReason });
 for (const g of result.generations) {

@@ -8,6 +8,8 @@ Run `arka` to open the terminal dashboard: choose a workspace and settings, then
 arka "Summarize the test failures and fix the regression"
 arka -w ~/my-project "Implement the parser and add unit tests"
 arka -w ~/my-project --task-file TASK.md
+arka --config run.yaml
+arka suite experiment.yaml
 ```
 
 The console uses [Pi's terminal components](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/tui.md), with a task prompt and slash commands inspired by [OpenCode](https://opencode.ai/docs/tui/). Type a task and press Enter to launch it in tmux. Use `/workspace` to change the target directory, `/settings` for run options, `/preset` for saved configurations, and `/runs` to preview output, attach, steer, or stop. `/quit` closes the console while background runs continue.
@@ -22,17 +24,16 @@ Use `/preset` for **Quick** (one 15-minute session), **Standard** (four 90-minut
 
 `/save` stores your current configuration under a name (model, limits, network, search, and checker settings); workspace and task stay separate. Load it later with `/preset`. Named presets live in `~/.config/arka/presets.json` (or under `XDG_CONFIG_HOME`). `arka ui` opens the console explicitly.
 
-Arka starts the task in a new **detached tmux session** and returns your terminal. It prints the exact command to watch the run, such as `tmux attach -t arka-my-project-a1b2c3d4`. One tmux session holds the whole run, including all of its fresh Pi sessions.
+Arka starts the task in a new **detached tmux session** running Pi's native coding-agent TUI, and returns your terminal. It prints the exact command to attach, such as `tmux attach -t arka-my-project-a1b2c3d4`. One tmux session holds the whole run, including all of its fresh Pi sessions.
 
-- Watch: use the printed `tmux attach` command. `tmux ls` lists sessions.
-- Detach and keep working: press **Ctrl-b**, then **d**. You can close your terminal after detaching.
-- Steer: attach, type a message, and press **Enter**. The agent reads it after its current step, the way Pi's own Enter-while-working does. In the dashboard, open the run and choose **Steer**.
-- Drop in: type `/in` in an attached pane to take over the live session in Pi's chat screen; `/out` or Ctrl-D hands it back.
-- Stop gracefully: attach and press **Ctrl-C** once; Arka writes its handoff before stopping. A second Ctrl-C exits immediately.
+- Attach (live Pi TUI): use the printed `tmux attach` command (or **Watch in tmux** in the dashboard). `tmux ls` lists sessions.
+- Steer natively: once attached, type in Pi's editor and press **Enter** to steer mid-turn (or **Alt+Enter** for a follow-up) without interrupting or restarting the session. Press **Esc** to pause an active turn so you can type a correction; `/continue` resumes autonomously. `!cmd` runs inside the same bubblewrap sandbox. From the dashboard, **Steer** sends a message over the run's private Unix control socket without attaching.
+- Detach and keep working: run `/detach` or press **Ctrl-b**, then **d**. You can close your terminal after detaching.
+- Stop gracefully: run `/quit`, press **Ctrl-D**, or press **Ctrl-C** twice (or use **Stop gracefully** in the dashboard); Arka writes its handoff before stopping. Requesting stop a second time exits immediately.
 - Finished output stays in its tmux pane. Remove a finished session with `tmux kill-session -t SESSION_NAME`.
 - Use `--foreground` to keep the run in your current terminal and receive its final exit status directly.
 
-"Headless" means Arka drives Pi's engine from code instead of Pi's chat screen: it sends the task, nudges the agent when it stops, and asks for the handoff itself. Attaching shows the progress log, and anything you type there is steering: it is logged as `[you] …` and saved in the transcript. A message typed while a session is wrapping up (handoff or final check) opens the next session instead, and one still waiting when the run ends is reported as not delivered. A successful launch means tmux was created; inspect the pane for progress or startup errors.
+Arka drives Pi's `AgentSessionRuntime` from code: it sends the task, nudges the agent when it stalls, verifies `done`, writes the handoff, and swaps to a fresh Pi session (`runtime.newSession()`) for the next generation while keeping Pi's live TUI attached across generations. Non-TTY runs fall back to plain timestamped log output. A successful launch means tmux was created; attach or open the dashboard to inspect progress or startup errors.
 
 ## Workspaces and generations
 
@@ -61,7 +62,40 @@ This allows up to four new agent sessions per invocation. The run stops early wh
 arka -w ~/my-project --gen-minutes 30 --max-generations 3 --total-minutes 90 "your task"
 ```
 
-The checker is optional and task-specific. It runs when the agent calls `done`, and again when a generation ends without one: exit 0 stops as `VERIFIED`. A failure at `done` sends the output back to the same agent to fix; after two failures, or at the end of a generation, a failure starts another generation if budget remains. Supply `--grader-dir /path/to/checks --check 'python3 -I /path/to/checks/check.py'` for one run. Without a checker, a reviewer verifies each `done`: a fresh session on the same model that can only read the workspace (read, ls, find, grep) and must accept or list what is missing. Its findings go back to the agent the same way, and acceptance is labeled `REVIEWED`. A reviewer is a model's judgment, so prefer a checker whenever the task has a concrete success test.
+The checker is optional and task-specific. It runs when the agent calls `done`, and again when a generation ends without one: exit 0 stops as `VERIFIED`. A failure at `done` sends the output back to the same agent to fix; after two failures, or at the end of a generation, a failure starts another generation if budget remains. Supply `--grader-dir /path/to/checks --check 'python3 -I /path/to/checks/check.py'` for one run. Without a checker, a reviewer verifies each `done`: a fresh session that can only read the workspace (`read`, `ls`, `find`, `grep`, including images when using a vision-capable model) and must accept or list what is missing. Its findings go back to the agent the same way, and acceptance is labeled `REVIEWED`.
+
+You can also assign a **separate LLM judge** (`--judge-model provider/id`, optional `--judge-thinking`, `--judge-base-url`, `--judge-vision`, and `--judge-prompt` / `--judge-prompt-file`). When `--judge-model` or `--judge-prompt` is set alongside `--check`, the check must exit 0 *and* the judge must accept. For custom OpenAI-compatible VLM servers (`--base-url`), pass `--vision` (or `--judge-vision`) so image attachments from `read` are sent to the model.
+
+## YAML configs and experiment suites
+
+Run a single configured job with `arka --config run.yaml` (any explicit CLI flags override values from the YAML), or run a batch/matrix experiment programmatically with `arka suite experiment.yaml`:
+
+```yaml
+name: parser-eval
+concurrency: 2
+output: ./runs/parser-eval
+
+defaults:
+  gen_minutes: 60
+  max_generations: 4
+  judge_model: anthropic/claude-opus-4-6
+
+matrix:
+  tasks:
+    - name: fix-parser
+      workspace: ./fixtures/repo-a
+      task_file: ./tasks/fix-parser.md
+      check: pytest -q
+  variants:
+    - name: sonnet
+      model: anthropic/claude-sonnet-4-6
+    - name: local-vlm
+      base_url: http://127.0.0.1:8001/v1
+      model: qwen-vl
+      vision: true
+```
+
+Each trial gets an isolated workspace copy (`copy_workspace: true` by default) and its own `stateDir`. By default (`mode: tmux`), trials launch as detached tmux runs so `arka` (the dashboard) monitors them live and lets you attach, steer, or stop any trial mid-suite; use `--foreground` (or `mode: headless`) for direct child processes without tmux, and `--dry-run` to preview expanded trials. As trials finish, Arka writes `results.jsonl`, `summary.md`, and a self-contained static `report.html` into the suite output directory. Regenerate reports anytime with `arka report DIR`.
 
 ### When the agent needs you
 

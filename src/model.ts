@@ -12,14 +12,21 @@ export interface ModelSpec {
 	baseUrl?: string;
 	apiKey?: string;
 	contextWindow: number;
+	/** Enable image input for --base-url models (Pi registry models already declare their own vision support). */
+	vision?: boolean;
 }
 
-export async function resolveModel(spec: ModelSpec): Promise<Pick<HarnessConfig, "modelRuntime" | "model">> {
-	const modelRuntime = await ModelRuntime.create();
+export function resolveModelOnRuntime(
+	modelRuntime: ModelRuntime,
+	spec: ModelSpec,
+	options: { localProvider?: string; flagPrefix?: string } = {},
+): HarnessConfig["model"] {
+	const localProvider = options.localProvider ?? "local";
+	const prefix = options.flagPrefix ?? "--";
 
 	if (spec.baseUrl) {
-		if (!spec.model) throw new Error("--base-url needs --model <served model name>");
-		modelRuntime.registerProvider("local", {
+		if (!spec.model) throw new Error(`${prefix}base-url needs ${prefix}model <served model name>`);
+		modelRuntime.registerProvider(localProvider, {
 			baseUrl: spec.baseUrl,
 			apiKey: spec.apiKey ?? "none", // vLLM ignores it unless started with --api-key
 			api: "openai-completions",
@@ -28,20 +35,37 @@ export async function resolveModel(spec: ModelSpec): Promise<Pick<HarnessConfig,
 					id: spec.model,
 					name: spec.model,
 					reasoning: true,
-					input: ["text"],
+					input: spec.vision ? ["text", "image"] : ["text"],
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 					contextWindow: spec.contextWindow,
 					maxTokens: Math.min(32_768, Math.floor(spec.contextWindow / 4)),
 				},
 			],
 		});
-		return { modelRuntime, model: mustGet(modelRuntime, "local", spec.model) };
+		return mustGet(modelRuntime, localProvider, spec.model);
 	}
 
-	if (!spec.model) return { modelRuntime };
+	if (!spec.model) return undefined;
 	const slash = spec.model.indexOf("/");
-	if (slash < 0) throw new Error(`--model must be provider/id (got "${spec.model}")`);
-	return { modelRuntime, model: mustGet(modelRuntime, spec.model.slice(0, slash), spec.model.slice(slash + 1)) };
+	if (slash < 0) throw new Error(`${prefix}model must be provider/id (got "${spec.model}")`);
+	return mustGet(modelRuntime, spec.model.slice(0, slash), spec.model.slice(slash + 1));
+}
+
+export async function resolveModel(spec: ModelSpec): Promise<Pick<HarnessConfig, "modelRuntime" | "model">> {
+	const modelRuntime = await ModelRuntime.create();
+	return { modelRuntime, model: resolveModelOnRuntime(modelRuntime, spec) };
+}
+
+export async function resolveModels(
+	worker: ModelSpec,
+	judge?: ModelSpec,
+): Promise<Pick<HarnessConfig, "modelRuntime" | "model" | "judgeModel">> {
+	const modelRuntime = await ModelRuntime.create();
+	const model = resolveModelOnRuntime(modelRuntime, worker, { localProvider: "local", flagPrefix: "--" });
+	const judgeModel = judge && (judge.model || judge.baseUrl)
+		? resolveModelOnRuntime(modelRuntime, judge, { localProvider: "local-judge", flagPrefix: "--judge-" })
+		: undefined;
+	return { modelRuntime, model, judgeModel };
 }
 
 function mustGet(runtime: ModelRuntime, provider: string, id: string) {

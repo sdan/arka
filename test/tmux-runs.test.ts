@@ -1,9 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { ControlRequest, ControlResponse } from "../src/control.ts";
 import { attachArkaRun, captureArkaRun, labelArkaPane, listArkaRuns, steerArkaRun, stopArkaRun, type ArkaRun } from "../src/tmux.ts";
 
 const run: ArkaRun = { name: "arka-alpha-deadbeef", pane: "%42", kind: "running" };
-const row = (entry: ArkaRun) => `${entry.name}\t${entry.pane}\t${entry.kind === "running" ? "0\t" : `1\t${entry.exitCode ?? ""}`}`;
+const row = (entry: ArkaRun) => [
+	entry.name,
+	entry.pane,
+	entry.kind === "running" ? "0" : "1",
+	entry.kind === "running" ? "" : String(entry.exitCode ?? ""),
+	entry.startedAt ? String(Math.floor(entry.startedAt / 1000)) : "",
+	entry.endedAt ? String(Math.floor(entry.endedAt / 1000)) : "",
+	entry.workspace ?? "",
+	entry.controlSocket ?? "",
+	entry.maxGenerations ? String(entry.maxGenerations) : "",
+	entry.generation ? String(entry.generation) : "",
+	entry.outcome ?? "",
+	entry.task ?? "",
+].join("\t");
 
 test("run list includes only valid Arka panes and preserves running, success, failure, and unknown exit states", () => {
 	const expected: ArkaRun[] = [
@@ -58,52 +72,80 @@ test("attach uses an exact session target and switches the existing client when 
 	}
 });
 
-test("stop refreshes the selected identity and sends one graceful interrupt only while it is running", () => {
+test("stop uses the control socket when present, and falls back to one C-c only for legacy running panes", async () => {
+	const withSocket: ArkaRun = { ...run, controlSocket: "/tmp/arka-ctl-1/s" };
+	const sent: [string, ControlRequest][] = [];
+	const tmuxCalls: string[][] = [];
+	await stopArkaRun(withSocket, (args) => {
+		tmuxCalls.push(args);
+		return row(withSocket);
+	}, async (socketPath, req): Promise<ControlResponse> => {
+		sent.push([socketPath, req]);
+		return { ok: true };
+	});
+	assert.deepEqual(tmuxCalls.map((args) => args[0]), ["list-panes"], "control socket stop must not inject tmux keys");
+	assert.deepEqual(sent, [["/tmp/arka-ctl-1/s", { type: "stop" }]]);
+
+	// Legacy pane without a control socket falls back to C-c.
 	const calls: string[][] = [];
-	stopArkaRun({ ...run, kind: "exited", exitCode: 0 }, (args) => {
+	await stopArkaRun({ ...run, kind: "exited", exitCode: 0 }, (args) => {
 		calls.push(args);
 		return args[0] === "list-panes" ? row(run) : "";
 	});
 	assert.deepEqual(calls.map((args) => args[0]), ["list-panes", "send-keys"]);
 	assert.deepEqual(calls[1], ["send-keys", "-t", run.pane, "C-c"]);
 	assert.ok(!calls.some((args) => args[0].startsWith("kill")));
+
 	const finishedCalls: string[][] = [];
-	stopArkaRun(run, (args) => {
+	await stopArkaRun(run, (args) => {
 		finishedCalls.push(args);
 		return row({ ...run, kind: "exited", exitCode: 0 });
 	});
 	assert.deepEqual(finishedCalls.map((args) => args[0]), ["list-panes"], "a pane that finished after selection must not receive input");
 });
 
-test("steer types one cleaned line into a running pane, and nothing into a finished one", () => {
+test("steer uses the control socket when available (preserving multiline text), and falls back to send-keys for legacy runs", async () => {
+	const withSocket: ArkaRun = { ...run, controlSocket: "/tmp/arka-ctl-2/s" };
+	const sent: [string, ControlRequest][] = [];
+	const socketCalls: string[][] = [];
+	await steerArkaRun(withSocket, "line one\nline two", (args) => {
+		socketCalls.push(args);
+		return row(withSocket);
+	}, async (socketPath, req): Promise<ControlResponse> => {
+		sent.push([socketPath, req]);
+		return { ok: true, delivery: "steered" };
+	});
+	assert.deepEqual(socketCalls.map((args) => args[0]), ["list-panes"]);
+	assert.deepEqual(sent, [["/tmp/arka-ctl-2/s", { type: "steer", message: "line one\nline two" }]]);
+
 	const calls: string[][] = [];
 	const live = (args: string[]) => { calls.push(args); return args[0] === "list-panes" ? row(run) : ""; };
-	// Ctrl-C and Ctrl-D would act as keys in the pane's line mode; a leading "-" must not become a tmux flag.
-	steerArkaRun(run, "  -use the\nfallback mode\x03 now\x04 ", live);
+	// Legacy run without control socket: Ctrl-C and Ctrl-D are stripped and a leading "-" stays after "--".
+	await steerArkaRun(run, "  -use the\nfallback mode\x03 now\x04 ", live);
 	assert.deepEqual(calls.slice(1), [["send-keys", "-t", run.pane, "-l", "--", "-use the fallback mode now"], ["send-keys", "-t", run.pane, "Enter"]]);
 	calls.length = 0;
-	steerArkaRun(run, "x".repeat(5000), live);
+	await steerArkaRun(run, "x".repeat(5000), live);
 	assert.equal(calls[1].at(-1)?.length, 1000, "stays under the terminal's line limit");
 	calls.length = 0;
-	steerArkaRun(run, " \x03\n ", live);
+	await steerArkaRun(run, " \x03\n ", live);
 	assert.equal(calls.length, 0, "an empty message sends nothing");
-	assert.throws(() => steerArkaRun(run, "hi", (args) => { calls.push(args); return row({ ...run, kind: "exited", exitCode: 0 }); }), /finished/);
+	await assert.rejects(() => steerArkaRun(run, "hi", (args) => { calls.push(args); return row({ ...run, kind: "exited", exitCode: 0 }); }), /finished/);
 	assert.deepEqual(calls.map((args) => args[0]), ["list-panes"]);
-	assert.throws(() => steerArkaRun({ ...run, name: "personal-session" }, "hi", () => assert.fail("no tmux call")), /Select an Arka run/);
+	await assert.rejects(() => steerArkaRun({ ...run, name: "personal-session" }, "hi", () => assert.fail("no tmux call")), /Select an Arka run/);
 });
 
-test("a stale or invalid selection cannot stop another pane or session", () => {
+test("a stale or invalid selection cannot stop another pane or session", async () => {
 	for (const current of [
 		{ ...run, pane: "%43" },
 		{ ...run, name: "arka-beta-cafebabe" },
 	]) {
 		const calls: string[][] = [];
-		assert.throws(() => stopArkaRun(run, (args) => { calls.push(args); return row(current); }), /no longer available/);
+		await assert.rejects(() => stopArkaRun(run, (args) => { calls.push(args); return row(current); }), /no longer available/);
 		assert.deepEqual(calls.map((args) => args[0]), ["list-panes"]);
 	}
 	let commands = 0;
 	const unexpected = () => { commands++; return ""; };
-	assert.throws(() => stopArkaRun({ ...run, name: "personal-session" }, unexpected), /Select an Arka run/);
+	await assert.rejects(() => stopArkaRun({ ...run, name: "personal-session" }, unexpected), /Select an Arka run/);
 	assert.throws(() => attachArkaRun({ ...run, pane: "%42; kill-server" }, unexpected), /Select an Arka run/);
 	assert.equal(commands, 0);
 });
@@ -124,13 +166,13 @@ test("run preview rechecks identity, requests bounded output, and removes termin
 
 test("runs carry tmux start/end times and the labels they wrote; a stray tab stays inside the task; bad labels are dropped", () => {
 	const listed = listArkaRuns(() => [
-		"arka-alpha-0123abcd\t%5\t0\t\t1793916079\t\t/tmp/ws-alpha\t4\t2\t\tRefactor the parser",
-		"arka-gamma-4567cdef\t%6\t1\t1\t1793891909\t1793891914\t\t\t\t\t",
-		"arka-beta-89abcdef\t%7\t1\t1\t1793891909\t1793913546\t/tmp/ws-beta\t3\t3\ttime\ttask\twith a tab",
-		"arka-beta-aaaaaaaa\t%8\t1\t1\t1793891909\t1793913546\t/tmp/ws-beta\tlots\t0\tbogus\t",
+		"arka-alpha-0123abcd\t%5\t0\t\t1793916079\t\t/tmp/ws-alpha\t/tmp/arka-ctl-1/s\t4\t2\t\tRefactor the parser",
+		"arka-gamma-4567cdef\t%6\t1\t1\t1793891909\t1793891914\t\t\t\t\t\t",
+		"arka-beta-89abcdef\t%7\t1\t1\t1793891909\t1793913546\t/tmp/ws-beta\trelative/bad\t3\t3\ttime\ttask\twith a tab",
+		"arka-beta-aaaaaaaa\t%8\t1\t1\t1793891909\t1793913546\t/tmp/ws-beta\t\tlots\t0\tbogus\t",
 	].join("\n"));
 	assert.deepEqual(listed, [
-		{ name: "arka-alpha-0123abcd", pane: "%5", kind: "running", startedAt: 1793916079000, workspace: "/tmp/ws-alpha", maxGenerations: 4, generation: 2, task: "Refactor the parser" },
+		{ name: "arka-alpha-0123abcd", pane: "%5", kind: "running", startedAt: 1793916079000, workspace: "/tmp/ws-alpha", controlSocket: "/tmp/arka-ctl-1/s", maxGenerations: 4, generation: 2, task: "Refactor the parser" },
 		{ name: "arka-gamma-4567cdef", pane: "%6", kind: "exited", exitCode: 1, startedAt: 1793891909000, endedAt: 1793891914000 },
 		{ name: "arka-beta-89abcdef", pane: "%7", kind: "exited", exitCode: 1, startedAt: 1793891909000, endedAt: 1793913546000, workspace: "/tmp/ws-beta", maxGenerations: 3, generation: 3, outcome: "time", task: "task with a tab" },
 		{ name: "arka-beta-aaaaaaaa", pane: "%8", kind: "exited", exitCode: 1, startedAt: 1793891909000, endedAt: 1793913546000, workspace: "/tmp/ws-beta" },
@@ -139,10 +181,11 @@ test("runs carry tmux start/end times and the labels they wrote; a stray tab sta
 
 test("a run labels only its own pane, one line per value, and a tmux failure never stops the run", () => {
 	const calls: string[][] = [];
-	labelArkaPane({ workspace: "/tmp/ws-alpha", task: "line one\n\tline two", maxGenerations: 4 }, "%5", (args) => { calls.push(args); return ""; });
+	labelArkaPane({ workspace: "/tmp/ws-alpha", controlSocket: "/tmp/arka-ctl-1/s", task: "line one\n\tline two", maxGenerations: 4 }, "%5", (args) => { calls.push(args); return ""; });
 	labelArkaPane({ generation: 2 }, "%5", (args) => { calls.push(args); return ""; });
 	assert.deepEqual(calls, [
 		["set-option", "-p", "-t", "%5", "@arka-workspace", "/tmp/ws-alpha"],
+		["set-option", "-p", "-t", "%5", "@arka-control", "/tmp/arka-ctl-1/s"],
 		["set-option", "-p", "-t", "%5", "@arka-generations", "4"],
 		["set-option", "-p", "-t", "%5", "@arka-task", "line one line two"],
 		["set-option", "-p", "-t", "%5", "@arka-generation", "2"],

@@ -13,7 +13,7 @@ const recordSchema = Type.Object({
 	endReason: Type.Union(["done", "blocked", "timeout", "stalled", "error", "interrupted", "crashed"].map((reason) => Type.Literal(reason))),
 	summary: Type.String(), notes: Type.Array(Type.String()), doneClaim: Type.Optional(Type.String()),
 	check: Type.Optional(Type.Object({ passed: Type.Boolean(), output: Type.String() })),
-	review: Type.Optional(Type.Object({ accepted: Type.Boolean(), feedback: Type.String() })),
+	review: Type.Optional(Type.Object({ accepted: Type.Boolean(), feedback: Type.String(), model: Type.Optional(Type.String()) })),
 	blocked: Type.Optional(Type.Object({ need: Type.String(), tried: Type.String() })),
 });
 const verdictLine = /^(VERIFIED \(check_passed\)|REVIEWED \(no check\) \(reviewed\)|CLAIMED DONE \(no check\) \(done\)) after [1-9]\d* generation\(s\)$/;
@@ -24,7 +24,7 @@ const plainText = (text: string) => stripVTControlCharacters(text).replace(/[\x0
 export function formatRunResult(result: HarnessResult, notebook: string): string {
 	const last = result.generations.at(-1);
 	const kind = result.success && last
-		? result.stopReason === "check_passed" && last.check?.passed ? "verified"
+		? result.stopReason === "check_passed" && last.check?.passed && (last.review === undefined || last.review.accepted) ? "verified"
 			: result.stopReason === "reviewed" && last.endReason === "done" && last.review?.accepted && !last.check ? "reviewed" : undefined
 		: undefined;
 	const lines: string[] = [];
@@ -70,7 +70,7 @@ export function readRunResult(output: string): RunResult | undefined {
 	} catch { return undefined; }
 	if (!record || (completed && record.endedAt !== completed[2])) return undefined;
 	if (legacy && (record.endReason !== legacy[2] || (record.check ? record.check.passed ? "passed" : "failed" : undefined) !== legacy[3])) return undefined;
-	if (kind === "verified" ? !record.check?.passed : record.endReason !== "done" || record.check !== undefined) return undefined;
+	if (kind === "verified" ? (!record.check?.passed || (record.review !== undefined && !record.review.accepted)) : record.endReason !== "done" || record.check !== undefined) return undefined;
 	if (kind === "reviewed" && !record.review?.accepted) return undefined;
 	return { kind, summary: plainText(record.doneClaim?.trim() || record.summary).trim(), generation, endedAt: record.endedAt, notebook };
 }

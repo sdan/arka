@@ -123,3 +123,54 @@ test("with --check, `done` runs the check at once and a pass is reused after the
 	assert.equal(blocked.records[0].endReason, "blocked");
 	assert.ok(logged.includes(`[gen 1] needs the operator: ${need}`));
 });
+
+test("with both --check and a separate judgeModel, check must pass first and the separate judge must also accept", async (t) => {
+	const { faux, run } = await fixture(t, "worker-combo");
+	const root = mkdtempSync(join(tmpdir(), "arka-combo-judge-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const judgeFaux = createFauxCore({ provider: "judge-combo", models: [{ id: "judge-v2" }] });
+	const modelRuntime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null });
+	modelRuntime.registerProvider("worker-combo", {
+		api: faux.api, baseUrl: "http://worker.invalid", apiKey: "unused", streamSimple: faux.streamSimple,
+		models: [{ id: "scripted", name: "scripted", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }],
+	});
+	modelRuntime.registerProvider("judge-combo", {
+		api: judgeFaux.api, baseUrl: "http://judge.invalid", apiKey: "unused", streamSimple: judgeFaux.streamSimple,
+		models: [{ id: "judge-v2", name: "judge-v2", reasoning: false, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }],
+	});
+
+	let checks = 0;
+	t.mock.method(ToolSandbox.prototype, "command", async () => {
+		checks++;
+		return { passed: true, output: "tests ok" };
+	});
+	faux.setResponses([
+		() => call("done", { summary: "First attempt." }),
+		(context: Context) => {
+			assert.match(lastUser(context), /JUDGE-REJECT/, "worker receives the separate judge's rejection even though check passed");
+			return call("done", { summary: "Second attempt with polish." });
+		},
+		handoff("HANDOFF-COMBO"),
+	]);
+	judgeFaux.setResponses([
+		(context: Context) => {
+			assert.match(lastUser(context), /Require screenshot verification/);
+			return call("verdict", { accept: false, feedback: "JUDGE-REJECT: missing screenshot." });
+		},
+		() => call("verdict", { accept: true, feedback: "Screenshot verified." }),
+	]);
+
+	const { result, records } = await run({
+		modelRuntime,
+		model: modelRuntime.getModel("worker-combo", "scripted"),
+		judgeModel: modelRuntime.getModel("judge-combo", "judge-v2"),
+		judgePrompt: "Require screenshot verification.",
+		checkCommand: "fixture-check",
+	});
+	assert.equal(result.success, true);
+	assert.equal(result.stopReason, "check_passed");
+	assert.equal(checks, 2);
+	assert.equal(records[0].check?.passed, true);
+	assert.equal(records[0].review?.accepted, true);
+	assert.equal(records[0].review?.model, "judge-combo/judge-v2");
+});

@@ -124,7 +124,7 @@ await import(pathToFileURL(${JSON.stringify(cli)}).href);
 		assert.equal(child.status, 0, child.stderr || child.error?.message || "CLI fixture failed");
 		const output = readFileSync(printed, "utf8");
 		assert.match(output, /Created tmux session: arka-ws-alpha-/);
-		assert.match(output, /Watch: tmux attach -t arka-ws-alpha-/);
+		assert.match(output, /Attach \(live Pi TUI\): tmux attach -t arka-ws-alpha-/);
 		assert.ok(!output.includes(task) && !output.includes("fixture-search-key"));
 		const payload = JSON.parse(readFileSync(report, "utf8"));
 		assert.equal(payload.cwd, root);

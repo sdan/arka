@@ -8,7 +8,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { runHarness } from "../src/harness.ts";
 import { loadNotebook } from "../src/notebook.ts";
 import { ToolSandbox } from "../src/sandbox.ts";
-import { Steering } from "../src/steering.ts";
+import { RunControl } from "../src/control.ts";
 
 type Context = { messages: { role: string }[] };
 const transcript = (context: Context) => JSON.stringify(context.messages);
@@ -30,15 +30,15 @@ test("operator messages reach a working agent, reopen a finished one, skip the h
 	t.mock.method(ToolSandbox.prototype, "command", async () => ({ passed: false, output: "not yet" })); // forces a second session
 
 	const logged: string[] = [];
-	const steering = new Steering((line) => logged.push(line));
+	const control = new RunControl({ log: (line) => logged.push(line) });
 	const faux = createFauxCore({ provider: "steering-fixture", models: [{ id: "scripted" }] });
 	faux.setResponses([
 		// Session 1, while working: the message is steered in after the current tool call.
-		() => { steering.send("STEER-1 use the fallback parser"); return fauxAssistantMessage(fauxToolCall("note", { text: "trying" }), { stopReason: "toolUse" }); },
+		() => { control.steer("STEER-1 use the fallback parser"); return fauxAssistantMessage(fauxToolCall("note", { text: "trying" }), { stopReason: "toolUse" }); },
 		(context: Context) => {
 			assert.match(lastUser(context), /STEER-1/, "a steered message arrives before the next model call");
-			// Typed just as the agent declares itself finished.
-			steering.send("STEER-2 also add tests");
+			// Sent just as the agent declares itself finished.
+			control.steer("STEER-2 also add tests");
 			return fauxAssistantMessage(fauxToolCall("done", { summary: "Parser updated." }), { stopReason: "toolUse" });
 		},
 		(context: Context) => {
@@ -49,10 +49,10 @@ test("operator messages reach a working agent, reopen a finished one, skip the h
 			assert.match(lastUser(context), /not accepted[\s\S]*not yet/, "a failing check at `done` sends its output back");
 			return fauxAssistantMessage(fauxToolCall("done", { summary: "Parser updated and tested." }), { stopReason: "toolUse" });
 		},
-		// Session 1 handoff: a message typed now must wait, even across the handoff's own tool call.
+		// Session 1 handoff: a message sent now must wait, even across the handoff's own tool call.
 		(context: Context) => {
 			assert.match(lastUser(context), /Your time for this generation is up/);
-			steering.send("STEER-3 next session: check edge cases");
+			control.steer("STEER-3 next session: check edge cases");
 			return fauxAssistantMessage(fauxToolCall("end_handoff", {}), { stopReason: "toolUse" });
 		},
 		(context: Context) => {
@@ -73,13 +73,13 @@ test("operator messages reach a working agent, reopen a finished one, skip the h
 
 	const result = await runHarness({
 		task: "Fix the build", workspace, stateDir, modelRuntime, model: modelRuntime.getModel("steering-fixture", "scripted"),
-		generationMs: 10000, totalMs: 60000, maxGenerations: 2, handoffMs: 2000, checkCommand: "fixture-check", log() {}, steering,
+		generationMs: 10000, totalMs: 60000, maxGenerations: 2, handoffMs: 2000, checkCommand: "fixture-check", log() {}, control,
 	});
 
 	assert.equal(result.stopReason, "max_generations");
 	const records = loadNotebook(join(stateDir, "notebook.jsonl"));
 	assert.deepEqual(records.map((record) => [record.endReason, record.doneClaim]), [["done", "Parser updated and tested."], ["done", "Edge cases checked."]]);
 	assert.match(records[0].summary, /^HANDOFF-1/);
-	assert.equal(steering.take(), undefined, "every message was delivered");
+	assert.equal(control.take(), undefined, "every message was delivered");
 	assert.deepEqual(logged, ["[you] STEER-1 use the fallback parser", "[you] STEER-2 also add tests", "[you] STEER-3 next session: check edge cases (held for the next session)"]);
 });

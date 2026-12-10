@@ -42,6 +42,9 @@ arka -w ~/my-project --sandbox-network host "Fetch the latest spec and update th
 
 | Setting | Flag or input | Default / meaning |
 |---|---|---|
+| YAML run config | `--config FILE` | Load run settings from YAML (paths resolve relative to the YAML file; CLI flags override YAML). |
+| Experiment suite | `arka suite FILE` | Run a YAML batch/matrix of trials (`--concurrency`, `--output`, `--foreground`, `--filter`, `--dry-run`) and write `results.jsonl`, `summary.md`, `report.html`. |
+| Regenerate report | `arka report DIR` | Regenerate `summary.md` and `report.html` for a suite output directory or single run `stateDir`. |
 | Workspace | `--workspace DIR`, `-w DIR` | Shared workspace edited in place across generations. Current directory by default. |
 | Task | Quoted argument or `--task TEXT` | Required to run. The dashboard lets you enter it. |
 | Task from a file | `--task-file FILE` | Read the task from this file. |
@@ -53,14 +56,17 @@ arka -w ~/my-project --sandbox-network host "Fetch the latest spec and update th
 | Run budget | `--total-minutes N` | 360 minutes. Controls starting another session; setup, handoff, and checker overhead can extend elapsed time. |
 | Tools network | `--sandbox-network none\|host` | `none`; see the network explanation above. |
 | Advanced web search | `--web-search` | Off. Uses Exa; loads its saved key automatically, with `EXA_API_KEY` as an override. |
-| Success checker | `--check COMMAND` | None. Runs at `done` and after each session; exit code zero means verified success. |
+| Success checker | `--check COMMAND` | None. Runs at `done` and after each session; exit code zero means verified success (or prerequisite before an explicit judge). |
 | Checker files | `--grader-dir DIR` | None. External checker files are mounted read-only for checker commands. |
+| Separate LLM judge | `--judge-model ID` | Optional judge model (`provider/id`, or served name with `--judge-base-url`). Also runs after `--check` passes when both are set. |
+| Judge server / key / vision | `--judge-base-url`, `--judge-api-key`, `--judge-context`, `--judge-vision`, `--judge-thinking` | Optional endpoint/settings for a custom OpenAI-compatible judge server (`ARKA_JUDGE_API_KEY` env var also supported). |
+| Judge rubric | `--judge-prompt TEXT`, `--judge-prompt-file FILE` | Optional extra judging criteria appended to the reviewer prompt. |
 | Additional skills | `--skills DIR` | Built-in PRO-LONG is always loaded. This adds a directory of `<name>/SKILL.md` folders. |
 | Batched tool scripts | `--codemode` | Off. Enables Pi's codemode tool for batching ordinary tools. |
 | State location | `--state-dir DIR` | `~/.local/state/arka/workspaces/<folder-name>-<path-hash>/`, outside the writable workspace. |
 | Custom model server | `--base-url URL` | None. Select an API-compatible server; also supply `--model`. |
-| Custom server key | `--api-key KEY` | Literal `none` when using `--base-url`. Normal providers use Pi's configured credentials or environment. This key is not shown or edited in the dashboard. |
-| Custom server context | `--context N` | 131072 tokens for models registered through `--base-url`. |
+| Custom server key | `--api-key KEY` | `ARKA_API_KEY` env var or literal `none` when using `--base-url`. Normal providers use Pi's configured credentials or environment. |
+| Custom server context / vision | `--context N`, `--vision` | 131072 tokens and text-only by default for `--base-url` models; pass `--vision` to allow image inputs on multimodal endpoints. |
 | Help | `--help`, `-h` | Print usage without starting a run. |
 
 Keep checker and additional skill files outside the writable workspace.
@@ -85,4 +91,4 @@ These keys are **visible to the agent**: it can print them, and with Host networ
 - Arka asks an idle agent to continue up to three times before ending that session as stalled.
 - Provider credentials and model defaults come from Pi. Advanced web search reads `~/.config/arka/exa-api-key` automatically, or `$XDG_CONFIG_HOME/arka/exa-api-key` when set. Store only the key in that file and keep its permissions at `600`. An exported `EXA_API_KEY` takes precedence. Arka does not load workspace `.env` files.
 
-The dashboard manages the same detached tmux runs as the CLI. Closing the dashboard leaves those runs active. Its run list can attach to a run or request a graceful stop; attaching displays logs. Typing `/in` there opens the same conversation in Pi's chat screen; `/out` or Ctrl-D hands it back to the run.
+The dashboard manages the same detached tmux runs as the CLI. Closing the dashboard leaves those runs active. Attaching opens the run's live Pi coding-agent TUI directly (type + Enter to steer mid-turn, Esc to pause, `/detach` or Ctrl-b d to leave it running in the background); **Steer** and **Stop gracefully** in the dashboard talk to the run over its private Unix control socket without injecting keystrokes.

@@ -9,23 +9,35 @@
  *
  * State that crosses generations: the workspace files plus notebook.jsonl. Pi transcripts stay on
  * disk for lookup but never enter a prompt.
+ *
+ * When `interactive` is true (default for TTY / tmux runs), Pi's native `InteractiveMode` TUI is
+ * mounted onto the live `AgentSessionRuntime` for the whole run: attaching shows the real Pi TUI,
+ * Enter steers mid-turn natively, Esc pauses for operator input, and `runtime.newSession()` swaps
+ * generations cleanly in-place without closing or respawning Pi.
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import type { Terminal } from "@earendil-works/pi-tui";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	type AgentSessionRuntime,
 	type CreateAgentSessionOptions,
-	createAgentSession,
+	type CreateAgentSessionRuntimeFactory,
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
 	createCodemodeExtension,
-	DefaultResourceLoader,
+	type DefaultResourceLoader,
 	getAgentDir,
 	type ModelRuntime,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { RunControl } from "./control.ts";
 import { type GenerationState, HANDOFF_TOOL, arkaExtension } from "./extension.ts";
+import { arkaTuiExtension, LivePiTui } from "./live-tui.ts";
 import {
 	appendRecord,
 	type CheckResult,
@@ -35,10 +47,8 @@ import {
 	renderNotebook,
 	type Review,
 } from "./notebook.ts";
-import { CONTINUE_PROMPT, generationBrief, HANDOFF_PROMPT, OPERATOR_LEFT_PROMPT, OPERATOR_PRESENT, rejectedPrompt, withOperatorMessage } from "./prompts.ts";
-import type { OperatorSessionRequest } from "./dropin.ts";
+import { CONTINUE_PROMPT, generationBrief, HANDOFF_PROMPT, rejectedPrompt, withOperatorMessage } from "./prompts.ts";
 import { reviewClaim } from "./review.ts";
-import type { Steering } from "./steering.ts";
 import { webSearchExtension } from "./web-search.ts";
 import { HISTORY_PATH, SANDBOX_TOOLS, ToolSandbox, type SandboxOptions } from "./sandbox.ts";
 import { lockState, prepareStateDirectory } from "./state.ts";
@@ -64,6 +74,12 @@ export interface HarnessConfig {
 	handoffMs: number;
 	/** External grader: a shell command run in the workspace, where exit 0 means solved. */
 	checkCommand?: string;
+	/** Optional separate LLM judge model. When set (or when `judgePrompt` is set), also judges after `--check` passes. */
+	judgeModel?: CreateAgentSessionOptions["model"];
+	/** Optional thinking level for the LLM judge model. */
+	judgeThinkingLevel?: CreateAgentSessionOptions["thinkingLevel"];
+	/** Optional extra acceptance criteria / rubric for the LLM judge. */
+	judgePrompt?: string;
 	/**
 	 * Add Pi's `codemode` tool: the model writes a JavaScript script (QuickJS sandbox) that calls the other
 	 * tools and returns only its output. Off by default.
@@ -81,10 +97,14 @@ export interface HarnessConfig {
 	log: (line: string) => void;
 	/** Called as each new session starts, with its number within this invocation (1 = first). */
 	onGeneration?: (started: number) => void;
-	/** Messages from the operator while the run works (see steering.ts). */
-	steering?: Steering;
-	/** Runs Pi's chat screen on a session file for the operator (dropin.ts). Without it, `/in` is refused. */
-	operatorSession?: (request: OperatorSessionRequest) => Promise<{ idleTimeout: boolean }>;
+	/** Live run controller: steering, pause/resume, status, and Unix control socket (see control.ts). */
+	control?: RunControl;
+	/** Mount Pi's native InteractiveMode TUI onto the live runtime (default: false). */
+	interactive?: boolean;
+	/** Optional Terminal implementation for interactive mode (e.g. a FakeTerminal in tests). */
+	terminal?: Terminal;
+	/** Called when the operator requests stop from the live TUI (/quit, Ctrl-D, double Ctrl-C). */
+	onStop?: (force: boolean) => void;
 }
 
 /** check_passed: the --check passed. reviewed: no --check, and the reviewer accepted a `done` claim. */
@@ -101,11 +121,11 @@ export interface HarnessResult {
 const MAX_CONTINUES = 3;
 /**
  * Failed verifications of `done` within one generation before it ends anyway. After that, a fresh agent with the
- * findings in its notebook is likelier to break the pattern than this one arguing with the same evidence.
+ * findings in its notebook is likelier to break a pattern than this one arguing with the same evidence.
  */
 const MAX_REJECTIONS = 2;
 const CHECK_TIMEOUT_MS = 10 * 60_000;
-/** Registered inactive by createCodemodeExtension(); runGeneration activates it when cfg.codemode is set. */
+/** Registered inactive by createCodemodeExtension(); runLineage activates it when cfg.codemode is set. */
 const CODEMODE_TOOL = "codemode";
 
 export async function runHarness(cfg: HarnessConfig): Promise<HarnessResult> {
@@ -142,116 +162,229 @@ async function runLineage(cfg: HarnessConfig, sandbox: ToolSandbox): Promise<Har
 	if (cfg.skillsDir && resolve(cfg.skillsDir).startsWith(cfg.workspace + sep)) {
 		cfg.log("[arka] WARNING: --skills is inside the workspace; the agent can rewrite the skills later generations load.");
 	}
+
+	const control = cfg.control ?? new RunControl({ log: cfg.log, onStop: cfg.onStop });
+	const sessionsDir = join(cfg.stateDir, "sessions");
+	// Workspace settings and executable extensions never configure the host runtime.
+	const trustedSettings = SettingsManager.create(homedir(), getAgentDir(), { projectTrusted: false });
+	const settingsManager = SettingsManager.inMemory({
+		defaultProvider: trustedSettings.getDefaultProvider(),
+		defaultModel: trustedSettings.getDefaultModel(),
+		defaultThinkingLevel: trustedSettings.getDefaultThinkingLevel(),
+		theme: trustedSettings.getThemeSetting(),
+		quietStartup: true,
+	}, { projectTrusted: false });
+
+	// Mutable per-generation state captured by the AgentSessionRuntime factory across `runtime.newSession()`.
+	let currentGen = 0;
+	let startedInInvocation = 0;
+	let currentState: GenerationState = { notes: [] };
+	let currentNotesFile = "";
+	let currentBrief = "";
+	let allowHarnessSwitch = false;
+	let inHandoff = false;
+	const getStatusLine = () => `gen ${currentGen} (${startedInInvocation}/${cfg.maxGenerations}) · /detach`;
+
+	const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+		const services = await createAgentSessionServices({
+			cwd,
+			agentDir,
+			modelRuntime: cfg.modelRuntime,
+			settingsManager,
+			resourceLoaderOptions: {
+				disabledBuiltinExtensions: ["mcp"],
+				noThemes: !cfg.interactive,
+				...ambientResources(cfg),
+				appendSystemPromptOverride: (base) => [...base, currentBrief],
+				extensionFactories: [
+					{ name: "sandbox", factory: sandbox.extension() },
+					{ name: "arka", factory: arkaExtension(currentState, currentNotesFile) },
+					{ name: "prolong", factory: prolongExtension(cfg.stateDir, cfg.log) },
+					...(cfg.interactive ? [{
+						name: "arka-tui",
+						factory: arkaTuiExtension({
+							control,
+							sandbox,
+							allowHarnessSwitch: () => allowHarnessSwitch,
+							isInHandoff: () => inHandoff,
+							getStatusLine,
+						}),
+					}] : []),
+					// The CLI loads codemode as a built-in; SDK hosts must add it. `models: false` keeps classifier and
+					// image-model providers out of scripts: the agent gets the same reach as its direct tools, batched.
+					...(cfg.codemode ? [{ name: CODEMODE_TOOL, factory: createCodemodeExtension({ mode: "on", models: false }) }] : []),
+					...(cfg.exaApiKey ? [{ name: "web-search", factory: webSearchExtension(cfg.exaApiKey) }] : []),
+				],
+			},
+		});
+		// Pi skips a malformed SKILL.md with only a diagnostic, so surface both what loaded and what didn't.
+		const skills = services.resourceLoader.getSkills();
+		cfg.log(`[gen ${currentGen}] skills: ${skills.skills.map((s) => s.name).join(", ") || "(none loaded)"}`);
+		for (const d of skills.diagnostics) cfg.log(`[gen ${currentGen}] skill ${d.type}: ${d.message}${d.path ? ` (${d.path})` : ""}`);
+		const created = await createAgentSessionFromServices({
+			services,
+			sessionManager,
+			sessionStartEvent,
+			model: cfg.model,
+			thinkingLevel: cfg.thinkingLevel ?? (cfg.model ? trustedSettings.getModelThinkingLevel(cfg.model.provider, cfg.model.id) : undefined),
+			tools: [...SANDBOX_TOOLS, "note", "done", "blocked", HANDOFF_TOOL, ...(cfg.codemode ? [CODEMODE_TOOL] : []), ...(cfg.exaApiKey ? ["web_search"] : [])],
+		});
+		return { ...created, services, diagnostics: services.diagnostics };
+	};
+
+	const hasExplicitJudge = Boolean(cfg.judgeModel || cfg.judgePrompt);
 	const deadline = Date.now() + cfg.totalMs;
 	// Don't start a generation that would get less than half a normal slot (capped at a minute).
 	const minBudgetMs = Math.min(60_000, cfg.generationMs / 2);
 
-	for (let started = 0; ; started++) {
-		const budgetMs = Math.min(cfg.generationMs, deadline - Date.now());
-		const stopReason: StopReason | undefined = cfg.signal?.aborted
-			? "interrupted"
-			: started >= cfg.maxGenerations
-				? "max_generations"
-				: budgetMs < minBudgetMs
-					? "time"
-					: undefined;
-		if (stopReason) return { success: false, stopReason, generations: lineage };
+	let runtime: AgentSessionRuntime | undefined;
+	let liveTui: LivePiTui | undefined;
+	try {
+		for (let started = 0; ; started++) {
+			const budgetMs = Math.min(cfg.generationMs, deadline - Date.now());
+			const stopReason: StopReason | undefined = cfg.signal?.aborted
+				? "interrupted"
+				: started >= cfg.maxGenerations
+					? "max_generations"
+					: budgetMs < minBudgetMs
+						? "time"
+						: undefined;
+			if (stopReason) return { success: false, stopReason, generations: lineage };
 
-		sandbox.resetScratch();
-		cfg.onGeneration?.(started + 1);
-		const record = await runGeneration(cfg, lineage, budgetMs, sandbox);
-		appendRecord(notebookPath, record);
-		lineage.push(record);
-		cfg.log(`[gen ${record.generation}] ended: ${record.endReason}${record.check ? `, check ${record.check.passed ? "PASSED" : "FAILED"}` : ""}`);
+			sandbox.resetScratch();
+			startedInInvocation = started + 1;
+			cfg.onGeneration?.(startedInInvocation);
+			currentGen = lineage.length + 1;
+			currentState = { notes: [] };
+			currentNotesFile = notesPath(cfg.stateDir, currentGen);
+			mkdirSync(dirname(currentNotesFile), { recursive: true });
+			writeFileSync(currentNotesFile, ""); // created up front, so a crash before the first note is still detected on resume
+			currentBrief = generationBrief({
+				generation: currentGen,
+				minutes: budgetMs / 60_000,
+				notebook: renderNotebook(lineage),
+				check: cfg.checkCommand,
+				judge: hasExplicitJudge,
+				transcriptsPath: HISTORY_PATH,
+			});
+			control.updateStatus({
+				generation: currentGen,
+				maxGenerations: cfg.maxGenerations,
+				phase: "starting",
+				workspace: cfg.workspace,
+				stateDir: cfg.stateDir,
+				task: cfg.task,
+			});
+			cfg.log(`[gen ${currentGen}] starting (${(budgetMs / 60_000).toFixed(1)} min budget, ${lineage.length} notebook entries)`);
 
-		if (record.blocked) cfg.log(`[gen ${record.generation}] needs the operator: ${record.blocked.need}`);
+			if (!runtime) {
+				runtime = await createAgentSessionRuntime(createRuntime, {
+					cwd: cfg.workspace,
+					agentDir: getAgentDir(),
+					sessionManager: SessionManager.create(cfg.workspace, sessionsDir),
+				});
+				if (cfg.interactive) {
+					liveTui = await LivePiTui.start(runtime, {
+						control,
+						signal: cfg.signal,
+						onStop: (force) => {
+							if (cfg.onStop) cfg.onStop(force);
+							else control.stop(force);
+						},
+						terminal: cfg.terminal,
+					});
+					if (exposed.length) {
+						liveTui.showWarning(`--check uses ${exposed.join(", ")} inside the workspace; keep graders outside the workspace.`);
+					}
+				} else {
+					await runtime.session.bindExtensions({});
+				}
+			} else {
+				allowHarnessSwitch = true;
+				try {
+					const replaced = await runtime.newSession();
+					if (replaced.cancelled) throw new Error("Generation transition was unexpectedly cancelled");
+				} finally {
+					allowHarnessSwitch = false;
+				}
+				if (!cfg.interactive) {
+					await runtime.session.bindExtensions({});
+				}
+			}
 
-		if (record.check?.passed) return { success: true, stopReason: "check_passed", generations: lineage };
-		// Without a grader, a `done` claim counts only once the reviewer accepted it.
-		if (!cfg.checkCommand && record.endReason === "done" && record.review?.accepted) return { success: true, stopReason: "reviewed", generations: lineage };
-		// A fresh agent would hit the same wall. The operator fixes it, then resumes the run.
-		if (record.endReason === "blocked") return { success: false, stopReason: "blocked", generations: lineage };
+			const session = runtime.session;
+			// Mode "on" keeps the built-ins declared, so the model can still call them directly. writeHandoff later
+			// narrows the set to end_handoff, which deactivates codemode for the handoff too.
+			session.setActiveToolsByName(session.getActiveToolNames().filter((name) => name !== HANDOFF_TOOL));
+			if (cfg.codemode) session.setActiveToolsByName([...session.getActiveToolNames(), CODEMODE_TOOL]);
+
+			const record = await runGeneration({
+				cfg,
+				session,
+				generation: currentGen,
+				state: currentState,
+				budgetMs,
+				sandbox,
+				control,
+				settingsManager,
+				trustedSettings,
+				hasExplicitJudge,
+				liveTui,
+				setInHandoff: (value) => { inHandoff = value; },
+			});
+			appendRecord(notebookPath, record);
+			lineage.push(record);
+			cfg.log(`[gen ${record.generation}] ended: ${record.endReason}${record.check ? `, check ${record.check.passed ? "PASSED" : "FAILED"}` : ""}${record.review ? `, review ${record.review.accepted ? "ACCEPTED" : "REJECTED"}` : ""}`);
+
+			if (record.blocked) cfg.log(`[gen ${record.generation}] needs the operator: ${record.blocked.need}`);
+
+			if (cfg.checkCommand) {
+				if (record.check?.passed && (!hasExplicitJudge || record.review?.accepted)) {
+					return { success: true, stopReason: "check_passed", generations: lineage };
+				}
+			} else if (record.endReason === "done" && record.review?.accepted) {
+				// Without a grader, a `done` claim counts only once the reviewer accepted it.
+				return { success: true, stopReason: "reviewed", generations: lineage };
+			}
+			// A fresh agent would hit the same wall. The operator fixes it, then resumes the run.
+			if (record.endReason === "blocked") return { success: false, stopReason: "blocked", generations: lineage };
+		}
+	} finally {
+		control.updateStatus({ phase: "done" });
+		liveTui?.stop();
+		if (runtime) await runtime.dispose();
 	}
 }
 
-async function runGeneration(cfg: HarnessConfig, lineage: GenerationRecord[], budgetMs: number, sandbox: ToolSandbox): Promise<GenerationRecord> {
-	const generation = lineage.length + 1;
-	const startedAt = new Date().toISOString();
-	const state: GenerationState = { notes: [] };
-	const notesFile = notesPath(cfg.stateDir, generation);
-	mkdirSync(dirname(notesFile), { recursive: true });
-	writeFileSync(notesFile, ""); // created up front, so a crash before the first note is still detected on resume
-	cfg.log(`[gen ${generation}] starting (${(budgetMs / 60_000).toFixed(1)} min budget, ${lineage.length} notebook entries)`);
+interface GenerationContext {
+	cfg: HarnessConfig;
+	session: AgentSession;
+	generation: number;
+	state: GenerationState;
+	budgetMs: number;
+	sandbox: ToolSandbox;
+	control: RunControl;
+	settingsManager: SettingsManager;
+	trustedSettings: SettingsManager;
+	hasExplicitJudge: boolean;
+	liveTui?: LivePiTui;
+	setInHandoff: (value: boolean) => void;
+}
 
-	// Workspace settings and executable extensions never configure the host runtime.
-	const trustedSettings = SettingsManager.create(homedir(), getAgentDir(), { projectTrusted: false });
-	const settingsManager = SettingsManager.inMemory({
-		defaultProvider: trustedSettings.getDefaultProvider(), defaultModel: trustedSettings.getDefaultModel(),
-		defaultThinkingLevel: trustedSettings.getDefaultThinkingLevel(),
-	}, { projectTrusted: false });
-	const brief = generationBrief({ generation, minutes: budgetMs / 60_000, notebook: renderNotebook(lineage), check: cfg.checkCommand, transcriptsPath: HISTORY_PATH });
-	const sessionsDir = join(cfg.stateDir, "sessions");
-	/** Called once per generation, and again on the same session file each time the operator hands it back. */
-	const openSession = async (sessionManager: SessionManager) => {
-		const resourceLoader = new DefaultResourceLoader({
-			cwd: cfg.workspace,
-			agentDir: getAgentDir(),
-			settingsManager,
-			disabledBuiltinExtensions: ["mcp"],
-			noThemes: true,
-			...ambientResources(cfg),
-			appendSystemPromptOverride: (base) => [
-				...base,
-				brief,
-			],
-			extensionFactories: [
-				{ name: "sandbox", factory: sandbox.extension() },
-				{ name: "arka", factory: arkaExtension(state, notesFile) },
-				{ name: "prolong", factory: prolongExtension(cfg.stateDir, cfg.log) },
-				// The CLI loads codemode as a built-in; SDK hosts must add it. `models: false` keeps classifier and
-				// image-model providers out of scripts: the agent gets the same reach as its direct tools, batched.
-				...(cfg.codemode ? [{ name: CODEMODE_TOOL, factory: createCodemodeExtension({ mode: "on", models: false }) }] : []),
-				...(cfg.exaApiKey ? [{ name: "web-search", factory: webSearchExtension(cfg.exaApiKey) }] : []),
-			],
-		});
-		await resourceLoader.reload();
-		// Pi skips a malformed SKILL.md with only a diagnostic, so surface both what loaded and what didn't.
-		const skills = resourceLoader.getSkills();
-		if (!sessionManager.getEntries().length) cfg.log(`[gen ${generation}] skills: ${skills.skills.map((s) => s.name).join(", ") || "(none loaded)"}`);
-		for (const d of skills.diagnostics) cfg.log(`[gen ${generation}] skill ${d.type}: ${d.message}${d.path ? ` (${d.path})` : ""}`);
-		const { session } = await createAgentSession({
-			cwd: cfg.workspace,
-			modelRuntime: cfg.modelRuntime,
-			model: cfg.model,
-			thinkingLevel: cfg.thinkingLevel ?? (cfg.model ? trustedSettings.getModelThinkingLevel(cfg.model.provider, cfg.model.id) : undefined),
-			resourceLoader,
-			settingsManager,
-			tools: [...SANDBOX_TOOLS, "note", "done", "blocked", HANDOFF_TOOL, ...(cfg.codemode ? [CODEMODE_TOOL] : []), ...(cfg.exaApiKey ? ["web_search"] : [])],
-			// Full transcript per generation, for auditing what each agent actually did.
-			sessionManager,
-		});
-		await session.bindExtensions({});
-		// Mode "on" keeps the built-ins declared, so the model can still call them directly. writeHandoff later
-		// narrows the set to end_handoff, which deactivates codemode for the handoff too.
-		session.setActiveToolsByName(session.getActiveToolNames().filter((name) => name !== HANDOFF_TOOL));
-		if (cfg.codemode) session.setActiveToolsByName([...session.getActiveToolNames(), CODEMODE_TOOL]);
-		const unsubscribe = session.subscribe((event) => logEvent(cfg.log, generation, event));
-		return { session, unsubscribe };
-	};
-	let { session, unsubscribe } = await openSession(SessionManager.create(cfg.workspace, sessionsDir));
+async function runGeneration(ctx: GenerationContext): Promise<GenerationRecord> {
+	const { cfg, session, generation, state, budgetMs, sandbox, control, settingsManager, trustedSettings, hasExplicitJudge, liveTui, setInHandoff } = ctx;
+	const startedAt = new Date().toISOString();
+	const unsubscribe = liveTui ? undefined : session.subscribe((event) => logEvent(cfg.log, generation, event));
 
 	// The generation timer aborts the agent wherever it is, mid-tool-call included.
 	let endReason: EndReason | undefined;
-	const ended = new AbortController(); // stops a check or review that is verifying `done` when time runs out
+	const ended = new AbortController(); // stops a check, review, or operator pause when time runs out
 	const stop = (reason: EndReason) => {
 		endReason ??= reason;
 		ended.abort();
 		void session.abort();
 	};
-	// The generation's clock counts the agent's time only: it is paused while the operator is dropped in.
-	let remainingMs = budgetMs, clockStarted = Date.now();
-	let timer = setTimeout(() => stop("timeout"), remainingMs);
-	const operator = { dropIns: 0, ms: 0 };
+	const timer = setTimeout(() => stop("timeout"), budgetMs);
 	const onInterrupt = () => stop("interrupted");
 	cfg.signal?.addEventListener("abort", onInterrupt, { once: true });
 
@@ -259,93 +392,84 @@ async function runGeneration(cfg: HarnessConfig, lineage: GenerationRecord[], bu
 	/** The check run at `done`. Reused after the handoff (which can't change files) unless the agent worked since. */
 	let doneCheck: CheckResult | undefined;
 	let review: Review | undefined;
+	let pausedByEsc = false;
+
 	const promptWork = async (prompt: string) => {
 		doneCheck = undefined;
-		await session.prompt(prompt);
+		pausedByEsc = false;
+		liveTui?.consumePauseRequest();
+		control.updateStatus({ phase: "working" });
+		await session.prompt(prompt, { source: "extension", expandPromptTemplates: false });
 		// Pi may resolve normally after a provider error. Inspect the terminal message,
 		// not every historical error event: an SDK retry can have recovered successfully.
-		// `/in` interrupts the step on purpose; that abort is not a provider error.
-		if (!endReason && !cfg.steering?.dropInRequested) error = terminalProviderError(session.messages);
+		if (!endReason) {
+			error = terminalProviderError(session.messages);
+			// In the live TUI, Esc aborts the active turn (mid-text or mid-tool) so the operator can type a correction.
+			if (liveTui && !error && (liveTui.consumePauseRequest() || lastAssistantAborted(session.messages))) {
+				pausedByEsc = true;
+			}
+		}
 	};
-	/** Verify a `done` claim with --check, or else the reviewer. Returns findings for the agent, or undefined if it holds. */
+
+	const runJudge = async (claim: string, signal: AbortSignal): Promise<Review | undefined> => {
+		const judgeModel = cfg.judgeModel;
+		const judgeThinkingLevel = cfg.judgeThinkingLevel ?? (judgeModel ? trustedSettings.getModelThinkingLevel(judgeModel.provider, judgeModel.id) : undefined);
+		const modelInfo = judgeModel ? ` (${judgeModel.provider}/${judgeModel.id})` : "";
+		cfg.log(`[gen ${generation}] reviewing the done claim${modelInfo}`);
+		liveTui?.showStatus(`Reviewing completion claim${modelInfo}…`);
+		const verdict = await reviewClaim({
+			task: cfg.task, claim, agent: session, model: judgeModel, thinkingLevel: judgeThinkingLevel, rubric: cfg.judgePrompt,
+			workspace: cfg.workspace, modelRuntime: cfg.modelRuntime, settingsManager, sandbox,
+			signal, log: (line) => cfg.log(`[gen ${generation} review] ${line}`),
+		});
+		if (signal.aborted) return undefined;
+		cfg.log(`[gen ${generation}] review ${verdict.accepted ? "ACCEPTED" : "REJECTED"}: ${oneLine(verdict.feedback, 200)}`);
+		return verdict;
+	};
+
+	/** Verify a `done` claim with --check, the LLM judge, or both. Returns findings for the agent, or undefined if it holds. */
 	const verifyDone = async (claim: string): Promise<string | undefined> => {
+		control.updateStatus({ phase: "verifying" });
 		if (cfg.checkCommand) {
+			liveTui?.showStatus(`Running check: ${cfg.checkCommand}`);
 			const result = await sandbox.command(cfg.checkCommand, ended.signal, CHECK_TIMEOUT_MS);
 			if (endReason) return undefined; // cut off mid-check: the loop ends and the normal check runs after the handoff
 			doneCheck = result;
 			cfg.log(`[gen ${generation}] check at done: ${result.passed ? "PASSED" : "FAILED"}`);
-			return result.passed ? undefined : `The check \`${cfg.checkCommand}\` failed. Output (tail):\n\`\`\`\n${result.output.slice(-1500)}\n\`\`\``;
+			if (!result.passed) return `The check \`${cfg.checkCommand}\` failed. Output (tail):\n\`\`\`\n${result.output.slice(-1500)}\n\`\`\``;
+			if (!hasExplicitJudge) return undefined;
 		}
-		cfg.log(`[gen ${generation}] reviewing the done claim`);
-		const verdict = await reviewClaim({
-			task: cfg.task, claim, agent: session, workspace: cfg.workspace, modelRuntime: cfg.modelRuntime, settingsManager, sandbox,
-			signal: ended.signal, log: (line) => cfg.log(`[gen ${generation} review] ${line}`),
-		});
-		if (endReason) return undefined; // cut off mid-review: never record a verdict the reviewer didn't finish
+		const verdict = await runJudge(claim, ended.signal);
+		if (endReason || !verdict) return undefined; // cut off mid-review: never record a verdict the reviewer didn't finish
 		review = verdict;
-		cfg.log(`[gen ${generation}] review ${verdict.accepted ? "ACCEPTED" : "REJECTED"}: ${oneLine(verdict.feedback, 200)}`);
 		return verdict.accepted ? undefined : `A reviewer inspected the workspace and found:\n\n${verdict.feedback}`;
 	};
-	/**
-	 * Hands the session file to the operator's own Pi and takes it back when they leave. Control passes through the
-	 * file: this session is closed first and a new one is opened on the same file afterwards (see dropin.ts).
-	 */
-	const dropIn = async (): Promise<boolean> => {
-		cfg.steering!.dropInRequested = false;
-		const sessionFile = session.sessionManager.getSessionFile();
-		const model = cfg.model ? `${cfg.model.provider}/${cfg.model.id}` : undefined;
-		const refusal = !cfg.operatorSession ? "this run has no terminal to drop into"
-			: !sessionFile || !existsSync(sessionFile) ? "the session has no saved turns yet"
-			: cfg.model?.provider === "local" ? "--base-url models are known only to this process; use a model from Pi's registry"
-			: undefined;
-		if (refusal) { cfg.log(`[arka] cannot drop in: ${refusal}`); return false; }
-		cfg.steering?.detach();
-		clearTimeout(timer);
-		remainingMs -= Date.now() - clockStarted;
-		try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
-		finally { unsubscribe(); session.dispose(); }
-		const began = Date.now();
-		cfg.log(`[gen ${generation}] operator dropped in; the generation clock is paused`);
-		try {
-			const { idleTimeout } = await cfg.operatorSession!({
-				sessionFile: sessionFile!, workspace: cfg.workspace, stateDir: cfg.stateDir, notesFile,
-				sandbox: { ...cfg.sandbox, skillsDir: cfg.skillsDir, scratchDir: sandbox.scratch },
-				systemPrompt: `${brief}\n\n${OPERATOR_PRESENT}`, model, exaApiKey: cfg.exaApiKey, thinkingLevel: cfg.thinkingLevel,
-			});
-			if (idleTimeout) cfg.log(`[gen ${generation}] operator idle; resuming without them`);
-		} catch (err) {
-			cfg.log(`[arka] drop-in failed: ${err instanceof Error ? err.message : err}`);
-		}
-		operator.dropIns++;
-		operator.ms += Date.now() - began;
-		state.notes = readFileSync(notesFile, "utf8").split("\n").filter(Boolean); // notes the agent took meanwhile
-		({ session, unsubscribe } = await openSession(SessionManager.open(sessionFile!, sessionsDir, cfg.workspace)));
-		cfg.steering?.attach(session);
-		clockStarted = Date.now();
-		timer = setTimeout(() => stop("timeout"), Math.max(remainingMs, 0));
-		cfg.log(`[gen ${generation}] operator left after ${Math.round((Date.now() - began) / 1000)}s; autonomous run resumes`);
-		return true;
-	};
+
 	try {
-		// Messages typed while the previous session wrapped up open this one.
-		const held = cfg.steering?.take();
-		cfg.steering?.attach(session);
+		// Messages sent while the previous session wrapped up open this one.
+		const held = control.take();
+		control.attach(session);
 		await promptWork(held ? withOperatorMessage(cfg.task, held) : cfg.task);
-		// prompt() resolves whenever the model stops calling tools. Then, in order: an operator message is the next prompt
-		// (and reopens a finished session); `blocked` ends the session; `done` is verified, and findings send the agent
-		// back to work; otherwise the agent is nudged to continue a bounded number of times.
+		// prompt() resolves whenever the model stops calling tools. Then, in order: an Esc pause waits for
+		// operator input; a queued operator message is the next prompt (and reopens a finished session);
+		// `blocked` ends the session; `done` is verified, and findings send the agent back to work;
+		// otherwise the agent is nudged to continue a bounded number of times.
 		for (let nudges = 0, rejections = 0, verified = false; !endReason && !error; ) {
-			if (cfg.steering?.dropInRequested) {
-				if (!(await dropIn())) continue;
-				// Whatever was claimed or verified predates the operator's conversation.
+			if (pausedByEsc) {
+				pausedByEsc = false;
 				state.doneClaim = state.blocked = undefined;
 				if (verified) review = undefined;
 				verified = false;
 				nudges = 0;
-				if (!endReason) await promptWork(cfg.steering?.take() ?? OPERATOR_LEFT_PROMPT);
+				control.updateStatus({ phase: "paused" });
+				liveTui?.showStatus("Paused — send a message to steer, or /continue to resume autonomously.");
+				const next = await control.waitForInput(ended.signal);
+				if (next.kind === "aborted" || endReason) break;
+				if (next.kind === "message") await promptWork(next.text);
+				else await promptWork(CONTINUE_PROMPT);
 				continue;
 			}
-			const typed = cfg.steering?.take();
+			const typed = control.take();
 			if (typed) {
 				// The claim, verdict or blocker predates the message; the agent must make it again.
 				// A rejected review stays: its findings still matter to the notebook if the agent then runs out of time.
@@ -356,7 +480,7 @@ async function runGeneration(cfg: HarnessConfig, lineage: GenerationRecord[], bu
 			} else if (state.blocked || verified) break;
 			else if (state.doneClaim) {
 				const findings = await verifyDone(state.doneClaim);
-				if (findings === undefined) verified = true; // one more pass, so a message typed during verification still lands
+				if (findings === undefined) verified = true; // one more pass, so a message sent during verification still lands
 				else if (++rejections >= MAX_REJECTIONS) break;
 				else {
 					state.doneClaim = undefined;
@@ -368,21 +492,30 @@ async function runGeneration(cfg: HarnessConfig, lineage: GenerationRecord[], bu
 	} catch (err) {
 		if (!endReason) error = err instanceof Error ? err.message : String(err);
 	} finally {
-		// Before the handoff prompt: from here on, typed messages wait for the next session.
-		cfg.steering?.detach();
+		// Before the handoff prompt: from here on, operator messages wait for the next session.
+		control.detach();
 		clearTimeout(timer);
 		cfg.signal?.removeEventListener("abort", onInterrupt);
 	}
 	endReason ??= error ? "error" : state.blocked ? "blocked" : state.doneClaim ? "done" : "stalled";
 
+	control.updateStatus({ phase: "handoff" });
+	setInHandoff(true);
+	liveTui?.showStatus("Writing generation handoff…");
 	let handoff: string;
 	try { handoff = await writeHandoff(session, cfg.handoffMs); }
 	finally {
-		try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
-		finally { unsubscribe(); session.dispose(); }
+		setInHandoff(false);
+		unsubscribe?.();
 	}
 	// Persist the completed handoff even when the operator stops before checking.
 	const check = doneCheck ?? (cfg.checkCommand && !cfg.signal?.aborted ? await sandbox.command(cfg.checkCommand, cfg.signal, CHECK_TIMEOUT_MS) : undefined);
+	// When both --check and an explicit LLM judge are configured, a post-handoff check pass still needs the judge's verdict.
+	if (hasExplicitJudge && check?.passed && !review && !cfg.signal?.aborted) {
+		const postSignal = cfg.signal ?? new AbortController().signal;
+		const postVerdict = await runJudge(state.doneClaim ?? (handoff || "(Generation ended after check passed.)"), postSignal);
+		if (postVerdict) review = postVerdict;
+	}
 
 	return {
 		generation,
@@ -396,7 +529,6 @@ async function runGeneration(cfg: HarnessConfig, lineage: GenerationRecord[], bu
 		review,
 		blocked: state.blocked,
 		error,
-		operator: operator.dropIns ? operator : undefined,
 	};
 }
 
@@ -415,7 +547,7 @@ export async function writeHandoff(session: HandoffSession, budgetMs: number): P
 	const firstNew = session.messages.length;
 	const timer = setTimeout(() => void session.abort(), budgetMs);
 	try {
-		await session.prompt(HANDOFF_PROMPT);
+		await session.prompt(HANDOFF_PROMPT, { source: "extension", expandPromptTemplates: false });
 	} catch {
 		// Fall through: an aborted handoff may still have produced partial text below.
 	} finally {
@@ -492,6 +624,11 @@ type SessionMessage = AgentSession["messages"][number];
 export function terminalProviderError(messages: readonly SessionMessage[]): string | undefined {
 	const last = messages.findLast((message) => message.role === "assistant");
 	return last?.role === "assistant" && last.stopReason === "error" ? last.errorMessage || "Provider returned an error without details" : undefined;
+}
+
+function lastAssistantAborted(messages: readonly SessionMessage[]): boolean {
+	const last = messages.findLast((message) => message.role === "assistant");
+	return last?.role === "assistant" && last.stopReason === "aborted";
 }
 
 function assistantText(message: SessionMessage): string {

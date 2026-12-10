@@ -3,9 +3,10 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { sendControlCommand, type ControlRequest, type ControlResponse } from "./control.ts";
 import type { StopReason } from "./harness.ts";
 
 export interface LaunchPayload {
@@ -18,6 +19,8 @@ export interface LaunchPayload {
 /** What a run writes on its own pane (see labelArkaPane). */
 export interface RunLabels {
 	workspace?: string;
+	/** Private Unix-domain control socket path for live steer/stop/status IPC. */
+	controlSocket?: string;
 	task?: string;
 	/** Session limit for this invocation. */
 	maxGenerations?: number;
@@ -38,16 +41,16 @@ export type ArkaRun = (
 
 const ARKA_SESSION = /^arka-[a-zA-Z0-9_-]+-[a-f0-9]{8}$/;
 const LABEL_OPTIONS = {
-	workspace: "@arka-workspace", maxGenerations: "@arka-generations", generation: "@arka-generation", outcome: "@arka-outcome", task: "@arka-task",
+	workspace: "@arka-workspace", controlSocket: "@arka-control", maxGenerations: "@arka-generations", generation: "@arka-generation", outcome: "@arka-outcome", task: "@arka-task",
 } as const;
 // The task is free text, so it comes last: a stray tab can only spill into its own field.
 const RUN_FORMAT = ["session_name", "pane_id", "pane_dead", "pane_dead_status", "session_created", "pane_dead_time",
-	LABEL_OPTIONS.workspace, LABEL_OPTIONS.maxGenerations, LABEL_OPTIONS.generation, LABEL_OPTIONS.outcome, LABEL_OPTIONS.task,
+	LABEL_OPTIONS.workspace, LABEL_OPTIONS.controlSocket, LABEL_OPTIONS.maxGenerations, LABEL_OPTIONS.generation, LABEL_OPTIONS.outcome, LABEL_OPTIONS.task,
 ].map((field) => `#{${field}}`).join("\t");
 
 /** Parse tmux's untyped tab-separated output at the process boundary. */
 function parseArkaRun(line: string): ArkaRun | undefined {
-	const [name, pane, dead, status, created, deadTime, workspace, maxGenerations, generation, outcome, ...task] = line.split("\t");
+	const [name, pane, dead, status, created, deadTime, workspace, controlSocket, maxGenerations, generation, outcome, ...task] = line.split("\t");
 	if (!ARKA_SESSION.test(name ?? "") || !/^%\d+$/.test(pane ?? "")) return undefined;
 	const count = (value?: string) => /^[1-9]\d{0,5}$/.test(value ?? "") ? Number(value) : undefined;
 	const epochMs = (value?: string) => /^\d{1,12}$/.test(value ?? "") ? Number(value) * 1000 : undefined;
@@ -57,6 +60,7 @@ function parseArkaRun(line: string): ArkaRun | undefined {
 	if (startedAt) info.startedAt = startedAt;
 	if (endedAt) info.endedAt = endedAt;
 	if (workspace) info.workspace = workspace;
+	if (controlSocket && isAbsolute(controlSocket) && !/\s/.test(controlSocket)) info.controlSocket = controlSocket;
 	if (count(maxGenerations)) info.maxGenerations = count(maxGenerations);
 	if (count(generation)) info.generation = count(generation);
 	if (STOP_REASONS.has(outcome ?? "")) info.outcome = outcome as StopReason;
@@ -115,25 +119,49 @@ export function attachArkaRun(run: ArkaRun, command: (args: string[]) => void = 
 	command([process.env.TMUX ? "switch-client" : "attach-session", "-t", `=${run.name}`]);
 }
 
-/** Recheck the selected pane before sending one graceful interrupt. Never kill a session. */
-export function stopArkaRun(run: ArkaRun, command: (args: string[]) => string = tmux): void {
+type ControlSender = (socketPath: string, request: ControlRequest) => Promise<ControlResponse>;
+
+/** Recheck the selected pane before requesting one graceful stop (via control socket, or C-c for legacy runs). Never kill a session. */
+export async function stopArkaRun(
+	run: ArkaRun,
+	command: (args: string[]) => string = tmux,
+	send: ControlSender = sendControlCommand,
+): Promise<void> {
 	assertArkaRun(run);
 	const current = listArkaRuns(command).find((candidate) => candidate.name === run.name && candidate.pane === run.pane);
 	if (!current) throw new Error("That run is no longer available. Refresh the run list.");
-	if (current.kind === "running") command(["send-keys", "-t", current.pane, "C-c"]);
+	if (current.kind !== "running") return;
+	if (current.controlSocket) {
+		const response = await send(current.controlSocket, { type: "stop" });
+		if (!response.ok) throw new Error(response.error);
+		return;
+	}
+	command(["send-keys", "-t", current.pane, "C-c"]);
 }
 
 /**
- * Type one message into a running pane, as if at its keyboard; the run reads it as a steering line. Control characters
- * are removed first: in the pane's line mode a literal Ctrl-C or Ctrl-D would act as a key, not text. Messages are capped
- * at 1000 characters, which keeps even 3-byte characters under the terminal's 4 KiB line limit.
+ * Send one steering message to a running Arka session. Uses the run's private Unix control socket so steering
+ * reaches `session.steer()` directly without injecting keystrokes into Pi's TUI. Falls back to `tmux send-keys`
+ * only for legacy runs started before control sockets existed.
  */
-export function steerArkaRun(run: ArkaRun, message: string, command: (args: string[]) => string = tmux): void {
+export async function steerArkaRun(
+	run: ArkaRun,
+	message: string,
+	command: (args: string[]) => string = tmux,
+	send: ControlSender = sendControlCommand,
+): Promise<void> {
 	assertArkaRun(run);
-	const text = message.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 1000);
-	if (!text) return;
+	const cleaned = message.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ").trim();
+	if (!cleaned) return;
 	const current = listArkaRuns(command).find((candidate) => candidate.name === run.name && candidate.pane === run.pane);
 	if (current?.kind !== "running") throw new Error("That run has finished; there is no agent to steer.");
+	if (current.controlSocket) {
+		const response = await send(current.controlSocket, { type: "steer", message: cleaned });
+		if (!response.ok) throw new Error(response.error);
+		return;
+	}
+	const text = cleaned.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 1000);
+	if (!text) return;
 	command(["send-keys", "-t", current.pane, "-l", "--", text]);
 	command(["send-keys", "-t", current.pane, "Enter"]);
 }
@@ -152,7 +180,7 @@ export function captureArkaRun(run: ArkaRun, command: (args: string[]) => string
 export function foregroundArgs(flags: Record<string, string | boolean | undefined>, task: string): string[] {
 	const args = ["--foreground"];
 	for (const [key, value] of Object.entries(flags)) {
-		if (["foreground", "help", "task", "task-file"].includes(key) || value === undefined || value === false) continue;
+		if (["foreground", "help", "task", "task-file", "config", "api-key", "judge-api-key", "judge-prompt-file"].includes(key) || value === undefined || value === false) continue;
 		args.push(value === true ? `--${key}` : `--${key}=${value}`);
 	}
 	// Explicit input avoids treating a task such as "ui" or "--help" as a CLI command.
@@ -168,7 +196,7 @@ function tmux(args: string[]): string {
 
 /** The command callback lets tests exercise launch failure/cleanup without a tmux server. */
 export function launchInTmux(
-	options: { label: string; cwd: string; argv: string[] },
+	options: { label: string; cwd: string; argv: string[]; env?: NodeJS.ProcessEnv },
 	command: (args: string[]) => string = tmux,
 ): string {
 	const label = options.label.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 32) || "run";
@@ -178,7 +206,7 @@ export function launchInTmux(
 	let created = false;
 	try {
 		// A private, one-use file keeps tasks and API keys out of tmux command strings.
-		writeFileSync(payloadFile, JSON.stringify({ cwd: options.cwd, argv: options.argv, env: process.env } satisfies LaunchPayload), { mode: 0o600 });
+		writeFileSync(payloadFile, JSON.stringify({ cwd: options.cwd, argv: options.argv, env: options.env ?? process.env } satisfies LaunchPayload), { mode: 0o600 });
 		// Configure retention before the real command can finish, even on an immediate error.
 		const pane = command(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name, "-n", "run", "-c", options.cwd, "/bin/sleep", "86400"]);
 		created = true;

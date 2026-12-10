@@ -79,8 +79,8 @@ export interface TuiServices {
 	launch(options: Parameters<typeof launchInTmux>[0]): string;
 	list(): ArkaRun[];
 	attach(run: ArkaRun): void;
-	stop(run: ArkaRun): void;
-	steer(run: ArkaRun, message: string): void;
+	stop(run: ArkaRun): void | Promise<void>;
+	steer(run: ArkaRun, message: string): void | Promise<void>;
 	capture(run: ArkaRun): string;
 }
 
@@ -424,11 +424,15 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 					catch (error) { notice = color.error(errorText(error)); }
 					finally { if (!finished) tui.start(); }
 					if (!finished) runs();
-				}, "Type there to steer · Ctrl-b then d detaches"),
+				}, "Open live Pi TUI · Enter steers · /detach or Ctrl-b d leaves it running"),
 				...(result ? [item("Full summary", () => fullSummary(run, result), "Scroll through the complete message")] : []),
 				...(run.kind === "running" && !stopping.has(stopKey) ? [item("Steer", () => steer(run), "Send the agent a message")] : []),
 				...(run.kind === "running" && !stopping.has(stopKey) ? [item(color.warning("Stop gracefully"), () => {
-					services.stop(run); stopping.add(stopKey); notice = color.warning("Stop requested. Arka may need time to write its handoff."); runs();
+					const onOk = () => { if (!finished) { stopping.add(stopKey); notice = color.warning("Stop requested. Arka may need time to write its handoff."); runs(); } };
+					const onErr = (error: unknown) => { if (!finished) { notice = color.error(errorText(error)); runs(); } };
+					const pending = services.stop(run);
+					if (pending instanceof Promise) void pending.then(onOk, onErr);
+					else onOk();
 				}, "Write a handoff, then stop")] : []), item("Back", runs),
 			], runs, 4);
 			const detail = result ? { verified: "Checker passed", reviewed: "Reviewer accepted · no checker", claimed: "No independent checker" }[result.kind]
@@ -463,7 +467,7 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			if (run.kind === "running") { watching = setInterval(refresh, 2000); refresh(); }
 		}
 
-		/** The message is typed into the run's pane; its log then shows "[you] …", which the preview picks up. */
+		/** Send a steer message via the run's control socket without attaching to tmux. */
 		function steer(run: ArkaRun) {
 			const input = new Input({ prompt: color.selected("› "), placeholder: "Message to the agent", placeholderStyle: color.muted });
 			const show = () => {
@@ -471,8 +475,13 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 				tui.setFocus(input);
 			};
 			input.onSubmit = (message) => {
-				try { services.steer(run, message); runActions(run); }
-				catch (error) { notice = color.error(errorText(error)); show(); }
+				const onOk = () => { if (!finished) runActions(run); };
+				const onErr = (error: unknown) => { if (!finished) { notice = color.error(errorText(error)); show(); } };
+				try {
+					const pending = services.steer(run, message);
+					if (pending instanceof Promise) void pending.then(onOk, onErr);
+					else onOk();
+				} catch (error) { onErr(error); }
 			};
 			input.onEscape = () => runActions(run);
 			show();

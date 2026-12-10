@@ -21,7 +21,7 @@ export interface SandboxOptions {
 	skillsDir?: string;
 	/** API keys from ~/.config/arka/agent-env, as environment variables. The agent can read these by design. */
 	env?: Record<string, string>;
-	/** Reuse another sandbox's /tmp (the operator's drop-in shares the run's). The owner creates and removes it. */
+	/** Reuse another sandbox's /tmp directory. The owner creates and removes it. */
 	scratchDir?: string;
 }
 
@@ -134,7 +134,7 @@ export class ToolSandbox {
 		this.ready = true;
 	}
 
-	/** A shell command inside the agent's own boundary, output streamed: the operator's `!` during a drop-in. */
+	/** A shell command inside the agent's own boundary, output streamed (e.g. operator `!` commands in the live Pi TUI). */
 	shell(command: string, onData: (data: Buffer) => void, signal?: AbortSignal, timeout = 600_000): Promise<{ exitCode: number | null }> {
 		if (!this.ready) throw new Error("Sandbox is not initialized; no host fallback is available");
 		return new Promise((resolve, reject) => {

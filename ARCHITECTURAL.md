@@ -24,22 +24,26 @@ CLI → resolve workspace, limits, model, and operator policy
 
 | Module | Responsibility |
 |---|---|
-| `src/cli.ts` | Parse operator flags and task; choose workspace, external state, network policy, and grader directory. |
+| `src/cli.ts` | Parse operator flags, `--config` YAML, `suite`, `report`, and task; choose workspace, external state, network policy, judge, and grader directory. |
+| `src/config.ts` | TypeBox-validated YAML loader for single runs (`--config`) and matrix/batch experiment suites (`arka suite`). |
+| `src/suite.ts` | Bounded-concurrency suite orchestrator with workspace copy isolation, tmux or headless execution, and graceful abort. |
+| `src/report.ts` | Token/cost extractor from Pi session logs plus `results.jsonl`, `summary.md`, and self-contained HTML-escaped `report.html` writer. |
 | `src/limits.ts` | Default generation/budget limits and validation. |
 | `src/tui.ts` | Workspace/task/settings menus and tmux run controls, using Pi's terminal components. |
 | `src/presets.ts` | Built-in time presets and named workspace-agnostic configurations saved outside workspaces. |
-| `src/tmux.ts`, `src/tmux-run.ts` | Start a detached run, preserve its caller environment, and retain the finished pane. A run writes its workspace, task, session progress, and outcome as tmux pane options (`@arka-*`), which the run list reads in one `list-panes` call. |
-| `src/harness.ts` | Session generations, work timer, terminal provider errors, handoff, checks, and crash recovery. |
+| `src/tmux.ts`, `src/tmux-run.ts` | Start a detached run, preserve its caller environment, and retain the finished pane. A run writes its workspace, control socket, task, session progress, and outcome as tmux pane options (`@arka-*`), which the run list reads in one `list-panes` call. |
+| `src/harness.ts` | `AgentSessionRuntime` generation loop, work timer, terminal provider errors, handoff, checks, and crash recovery. |
+| `src/live-tui.ts` | Mounts Pi's native `InteractiveMode` onto the live `AgentSessionRuntime`, keeps `!` bash sandboxed, guards generation switches and handoffs, and adds `/detach`, `/continue`, and `/arka`. |
+| `src/control.ts` | Live operator steering, pause/resume queue, graceful stop, and private Unix-domain control socket for dashboard IPC. |
 | `src/prolong.ts` | Bundled PRO-LONG recorder, loaded as an explicit Pi extension; session IDs and append-only history. |
 | `src/sandbox.ts` | OS boundary, tool dispatch, cancellation, serialized file mutations, and isolated check execution. |
 | `src/sandbox-worker.ts` | Execute one existing Pi built-in tool inside the boundary; return structured results. |
 | `src/state.ts` | External lineage paths and kernel-backed per-lineage writer locking. |
 | `src/notebook.ts` | Load, validate, recover, append, and render generation records. |
 | `src/extension.ts` | Host-controlled `note`, `done`, `blocked`, and inert `end_handoff` tools. |
-| `src/review.ts` | The reviewer: a read-only Pi session that judges a `done` claim when there is no `--check`. |
-| `src/steering.ts` | Routes lines typed into the run's pane to the live session, the next prompt, or the next session. |
-| `src/prompts.ts` | Generation brief, continuation request, and handoff request. |
-| `src/model.ts` | Pi model registry or explicit OpenAI-compatible endpoint. |
+| `src/review.ts` | The reviewer / LLM judge: a read-only Pi session (same model by default, or `--judge-model` + optional `--judge-prompt`) that judges `done` claims (including reading images when vision-capable). |
+| `src/prompts.ts` | Generation brief, continuation request, review prompt, and handoff request. |
+| `src/model.ts` | Pi model registry or explicit OpenAI-compatible endpoints (worker and optional judge, with `--vision` support). |
 | `src/web-search.ts` | Advanced web search through Exa, with bounded highlights. |
 | `src/credentials.ts` | Host-side search key and shared agent environment keys from Arka's private configuration. |
 | `src/pi-extension.ts` | Interactive notebook commands and real session replacement. See the separate scope below. |
@@ -95,23 +99,22 @@ A notes file without a completed record is recovered as a `crashed` generation o
 
 Keeping the full handoff history is intentional until task comparisons establish a better selection policy. Raw histories remain available for evaluating future policies; no extra summarizer or speculative memory system is added.
 
-## Steering
+## Live Pi TUI and Steering
 
-The CLI reads lines typed into the run's pane (`readline` with `terminal: false`, so the terminal keeps its normal line editing and Ctrl-C still reaches the SIGINT handler). The dashboard's **Steer** types into the same pane with `tmux send-keys -l`, after removing control characters. `Steering` then routes each line:
+Each interactive TTY/tmux run mounts Pi's native `InteractiveMode` (`src/live-tui.ts`) directly onto the run's live `AgentSessionRuntime` via `InteractiveMode.init()` (leaving Arka's generation loop in charge of prompts, timers, verification, and `runtime.newSession()`). Attaching to the tmux session opens Pi's real coding-agent TUI with live streaming, tool diffs, thinking toggles, sandboxed `!` bash (`user_bash` → `ToolSandbox.shell`), `--base-url` models, and `codemode` all active in-process.
 
-| When the line arrives | Delivery |
+Every run also listens on a private Unix-domain control socket (`@arka-control`, mode `0600` inside a `0700` temp directory) owned by `RunControl` (`src/control.ts`). The dashboard's **Steer** and **Stop gracefully** actions send JSON commands (`steer`, `follow_up`, `stop`, `status`) directly over this socket instead of injecting tmux keystrokes.
+
+| When operator input arrives | Delivery |
 |---|---|
-| The agent is working | `session.steer()`: Pi delivers it after the current tool calls, before the next model call |
-| Between two harness prompts | It becomes the next prompt instead of the "keep working" nudge or verification, and clears an earlier `done` claim, accepted review, or blocker |
-| Verifying `done` | Held until the agent next stops; a message sent during a passing review still reopens the session |
-| Handoff, check, or startup | Held, then appended to the next session's first prompt (`withOperatorMessage`) |
+| Typing + Enter in Pi TUI while streaming | Pi's native `session.prompt(text, { streamingBehavior: "steer" })` (Alt+Enter queues `followUp`) |
+| Dashboard **Steer** over control socket while streaming | `session.steer()` directly on the live session |
+| Pressing **Esc** in Pi TUI while streaming | Aborts the active turn and pauses the autonomous loop until the operator sends a message or runs `/continue` |
+| Between turns or while verifying `done` | Captured in `RunControl`, becomes the next prompt, and clears any earlier `done` claim, accepted review, or blocker |
+| During handoff or startup | Intercepted by the `input` hook / detached `RunControl`, held, and added to the next generation's first prompt (`withOperatorMessage`) |
 | After the last session | Logged as not delivered |
 
-The harness detaches the session before the handoff prompt, so operator text never becomes a notebook entry. A steer that lands just as the agent finishes stays in Pi's queue; `clearQueue()` reclaims it, so it is delivered as the next prompt and not dropped. Steering does not touch the sandbox, tools, or timers. The operator is trusted input, the same as the task.
-
-## Dropping in
-
-`/in` hands the conversation to the operator in Pi's own chat screen (`src/dropin.ts`). Pi's session file is the source of truth and Pi does not lock it, so control passes through the file with one writer at a time: the harness interrupts the current step, closes its session, and runs stock `pi --session <file>` in the same terminal; when that exits it reopens the file and continues. The operator's Pi loads only `src/dropin-extension.ts`, which replaces the file and shell tools with the sandboxed ones, runs `!` commands in the same sandbox (`user_bash`), keeps `note` and `web_search`, and refuses `/new`, `/resume`, `/fork` and `/clone`. `done` and `blocked` are unavailable there. The generation clock is paused meanwhile, the harness takes the session back after 15 minutes without a new entry, and the generation record counts the drop-ins (`operator`). Drop-in is refused for `--base-url` models, which only the harness process knows, and codemode is not available in the chat screen.
+`arkaTuiExtension` refuses manual `/new`, `/resume`, `/fork`, and `/clone` while allowing Arka's own `runtime.newSession()` generation transitions (which automatically rebind `InteractiveMode` to generation N+1). `/detach` runs `tmux detach-client`, and `/quit`, Ctrl-D, or double Ctrl-C routes into Arka's graceful handoff-and-stop flow instead of exiting abruptly. Non-TTY runs skip `InteractiveMode` and emit plain timestamped logs.
 
 ## Goal mode
 
@@ -121,8 +124,9 @@ Arka is goal mode by construction: the task is the goal, the work loop keeps the
 
 | Run has | Verifier | On failure |
 |---|---|---|
-| `--check` | the check command, in its isolated process | its output tail is the agent's next prompt (`rejectedPrompt`) |
-| no `--check` | `reviewClaim()`: a fresh session on the same model, tools `read ls find grep verdict` only | its findings are the agent's next prompt |
+| `--check` only | the check command, in its isolated process | its output tail is the agent's next prompt (`rejectedPrompt`) |
+| no `--check` | `reviewClaim()`: a fresh read-only session (`read ls find grep verdict` only) on the worker's model or `--judge-model` | its findings are the agent's next prompt |
+| `--check` + `--judge-model` / `--judge-prompt` | `--check` runs first; once it exits 0, `reviewClaim()` inspects the workspace against the task and rubric | failure output or judge findings become the agent's next prompt; both must pass to finish |
 
 After `MAX_REJECTIONS` (2) failures the session ends anyway: a fresh agent with the findings in its notebook is likelier to break a pattern than one arguing with the same evidence. A passing check at `done` is reused as the generation's verdict (the handoff cannot change files); any further work invalidates it. An unfinished review (timeout, provider error, no `verdict` call) is a rejection, never a pass. The reviewer gets no write, edit, or bash tool at all (`sandbox.extension(only)` registers only the read-only ones), so it cannot repair the work it judges, and text planted in the workspace cannot make it run anything. The agent's claim reaches it fenced as `<claim>` data.
 

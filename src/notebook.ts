@@ -27,11 +27,13 @@ export interface CheckResult {
 	output: string;
 }
 
-/** The reviewer's verdict on the generation's last `done` claim, when there is no --check. */
+/** The reviewer/judge verdict on the generation's `done` claim. */
 export interface Review {
 	accepted: boolean;
 	/** What it found missing, or the evidence it accepted. */
 	feedback: string;
+	/** Which judge model produced the verdict (provider/id), when known. */
+	model?: string;
 }
 
 export interface GenerationRecord {
@@ -51,7 +53,7 @@ export interface GenerationRecord {
 	review?: Review;
 	blocked?: Blocker;
 	error?: string;
-	/** The operator dropped into this generation's session (dropin.ts): how often, and for how long in total. */
+	/** Legacy field from earlier notebooks that recorded separate operator drop-in sessions. */
 	operator?: { dropIns: number; ms: number };
 }
 
@@ -89,7 +91,7 @@ function isGenerationRecord(value: unknown): value is GenerationRecord {
 		&& ["done", "blocked", "timeout", "stalled", "error", "interrupted", "crashed"].includes(r.endReason)
 		&& typeof r.summary === "string" && Array.isArray(r.notes) && r.notes.every((note) => typeof note === "string")
 		&& (r.check === undefined || (typeof r.check?.passed === "boolean" && typeof r.check.output === "string"))
-		&& (r.review === undefined || (typeof r.review?.accepted === "boolean" && typeof r.review.feedback === "string"))
+		&& (r.review === undefined || (typeof r.review?.accepted === "boolean" && typeof r.review.feedback === "string" && (r.review.model === undefined || typeof r.review.model === "string")))
 		&& (r.blocked === undefined || (typeof r.blocked?.need === "string" && typeof r.blocked.tried === "string"));
 }
 

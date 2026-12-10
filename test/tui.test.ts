@@ -605,7 +605,7 @@ test("the run list shows newest first when each run started, how far it got, and
 		assert.match(listing, /\d\d:\d\d {2}beta\s+Blocked · needs you · 1 session · 5m · “Publish the release”/);
 		assert.ok(listing.indexOf("alpha") < listing.indexOf("beta"), "the newest run comes first");
 		terminal.send("\r");
-		assert.match(await visibleScreen(terminal), /\/tmp\/ws-alpha · started \d\d:\d\d · “Refactor the parser”/);
+		assert.match(await visibleScreen(terminal), /\/tmp\/ws-alpha · started (?:[A-Z][a-z]{2} \d+ )?\d\d:\d\d · “Refactor the parser”/);
 	} finally { if (terminal.started) terminal.send("\x03"); await closed; }
 });
 
