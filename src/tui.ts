@@ -268,18 +268,85 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			void services.listModels().then((models) => {
 				if (finished) return;
 				const clearLabel = field === "judgeModel" ? "Same as worker (clear)" : "Pi default (clear)";
-				const actions: Action[] = [
-					item("Type custom provider/id…", () => edit(field, title, back, "Enter save · Esc cancel · Use provider/id or served name with --base-url"), "Enter manually"),
-					item(clearLabel, () => { draft[field] = ""; notice = ""; back(); }),
-					...models.map((m) => {
+				const hasConfigured = models.some((m) => m.configured);
+				let readyOnly = false;
+				const search = new Input({ prompt: color.selected("› "), placeholder: "Type to filter (e.g. opus, sonnet, gpt, gemini)…", placeholderStyle: color.muted });
+				const framedSearch = frameInput(search, "Filter models");
+				let list!: SelectList;
+				let choices = new Map<string, () => void>();
+
+				const rebuildList = () => {
+					const query = search.getValue().trim();
+					const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+					const matched = models.filter((m) => {
+						if (readyOnly && !m.configured) return false;
+						if (!terms.length) return true;
+						const hay = `${m.ref} ${m.name} ${m.configured ? "ready" : "auth"} ${m.vision ? "vision" : ""} ${m.reasoning ? "reasoning" : ""}`.toLowerCase();
+						return terms.every((term) => hay.includes(term));
+					});
+					const actions: Action[] = [];
+					if (!query) {
+						actions.push(item("Type custom provider/id…", () => edit(field, title, back, "Enter save · Esc cancel · Use provider/id or served name with --base-url"), "Enter manually"));
+						actions.push(item(clearLabel, () => { draft[field] = ""; notice = ""; back(); }));
+					}
+					for (const m of matched) {
 						const tags = [m.configured ? "ready" : "needs auth", m.vision ? "vision" : undefined, m.reasoning ? "reasoning" : undefined].filter(Boolean).join(" · ");
-						return item(m.configured ? m.ref : color.muted(m.ref), () => {
+						const currentMark = draft[field]?.trim() === m.ref ? " (current)" : "";
+						actions.push(item(`${m.configured ? m.ref : color.muted(m.ref)}${currentMark}`, () => {
 							draft[field] = m.ref; notice = ""; back();
-						}, tags);
-					}),
-					item("Back", back),
-				];
-				menu(title, actions, back);
+						}, tags));
+					}
+					if (query) {
+						actions.push(item(`Use “${query}”`, () => { draft[field] = query; notice = ""; back(); }, "Use typed model ID"));
+					}
+					choices = new Map(actions.map((a, i) => [String(i), a.select]));
+					const items: SelectItem[] = actions.map((a, i) => ({ value: String(i), label: a.label, description: a.description }));
+					const maxVisible = Math.max(4, Math.min(12, terminal.rows - 13));
+					list = new SelectList(items, maxVisible, theme, { minPrimaryColumnWidth: 34, maxPrimaryColumnWidth: 52 });
+					list.onSelect = ({ value }) => { choices.get(value)?.(); };
+					list.onCancel = back;
+				};
+
+				rebuildList();
+				const status = new Text("", 1, 0);
+				const updateStatus = () => {
+					const scope = readyOnly ? color.success("Ready only") : "All models";
+					const count = models.filter((m) => !readyOnly || m.configured).length;
+					status.setText(`${color.muted("Showing")} ${scope} ${color.muted(`(${count})`)}  ${hasConfigured ? color.muted("· Tab toggle ready-only") : ""}`);
+				};
+				updateStatus();
+
+				const picker: Component & Focusable = {
+					get focused() { return search.focused; },
+					set focused(v: boolean) { search.focused = v; },
+					render(width) {
+						return [...framedSearch.render(width), ...status.render(width), ...list.render(width)];
+					},
+					handleInput(data) {
+						if (matchesKey(data, "escape")) { back(); return; }
+						if (matchesKey(data, "up") || matchesKey(data, "down") || matchesKey(data, "pageUp") || matchesKey(data, "pageDown") || matchesKey(data, "enter") || matchesKey(data, "return")) {
+							list.handleInput(data);
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "tab") && hasConfigured) {
+							readyOnly = !readyOnly;
+							rebuildList();
+							updateStatus();
+							tui.requestRender();
+							return;
+						}
+						const before = search.getValue();
+						search.handleInput(data);
+						if (search.getValue() !== before) {
+							rebuildList();
+						}
+						tui.requestRender();
+					},
+					invalidate() { framedSearch.invalidate(); status.invalidate(); list.invalidate(); },
+				};
+				screen(title, picker, "Type to filter · ↑/↓ select · Enter choose · Tab ready-only · Esc back");
+				tui.setFocus(picker);
 			}, (error) => {
 				if (finished) return;
 				notice = color.warning(`Could not list models (${errorText(error)}); enter manually.`);

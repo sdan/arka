@@ -299,14 +299,17 @@ test("TUI guards unusable workspaces with one-click scratch creation and provide
 		const homeScreen = await waitForScreen(terminal, /Cannot use the filesystem root/);
 		assert.match(homeScreen, /\/scratch/);
 
-		// 2. `/model` opens the selectable Pi model list and saves the chosen model.
+		// 2. `/model` opens the searchable Pi model selector: Tab toggles ready-only, typing filters live, Enter selects top match.
 		terminal.resetOutput();
 		terminal.send("/model");
 		terminal.send("\r");
 		await waitForScreen(terminal, /anthropic\/claude-opus-4-6/);
-		// Index 0 = Type custom, 1 = Pi default (clear), 2 = anthropic/claude-opus-4-6
-		terminal.send("\x1b[B");
-		terminal.send("\x1b[B");
+		terminal.resetOutput();
+		terminal.send("\t");
+		const readyScreen = await waitForScreen(terminal, /Ready only \(1\)/);
+		assert.doesNotMatch(readyScreen, /openai\/gpt-5/, "ready-only filter hides unconfigured models");
+		terminal.send("opus");
+		await waitForScreen(terminal, /anthropic\/claude-opus-4-6/);
 		terminal.send("\r");
 		await waitForScreen(terminal, /Model anthropic\/claude-opus-4-6/);
 
