@@ -6,7 +6,7 @@ import { Container, Editor, Input, ProcessTerminal, SelectList, Text, TuiMainScr
 import { DEFAULT_LIMITS, resolveRunLimits } from "./limits.ts";
 import { getExaApiKey } from "./credentials.ts";
 import { listKnownModels, type ModelOption } from "./model.ts";
-import { assertLaunchReady, createScratchWorkspace, validateWorkspace } from "./preflight.ts";
+import { assertLaunchReady, collectSetupChecks, createScratchWorkspace, type PreflightCheck, saveDefaultPiModel, validateWorkspace } from "./preflight.ts";
 import { applyRunPreset, listRecentPresets, listRunPresets, presetMatchesDraft, recordRecentPreset, saveRunPreset, type RunPreset } from "./presets.ts";
 import { readRunResult, type RunResult } from "./run-result.ts";
 import { attachArkaRun, captureArkaRun, foregroundArgs, launchInTmux, listArkaRuns, steerArkaRun, stopArkaRun, type ArkaRun } from "./tmux.ts";
@@ -98,13 +98,16 @@ export interface TuiServices {
 	steer(run: ArkaRun, message: string): void | Promise<void>;
 	capture(run: ArkaRun): string;
 	preflight(draft: RunDraft): void;
+	setupChecks(draft: RunDraft): PreflightCheck[];
 	listModels(): Promise<ModelOption[]>;
+	saveDefaultModel(provider: string, id: string): Promise<void>;
 	createScratch(): string;
 }
 
 export interface ArkaTuiOptions {
 	workspace?: string;
 	terminal?: Terminal;
+	initialScreen?: "home" | "setup";
 	services?: Partial<TuiServices>;
 }
 
@@ -127,9 +130,22 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			baseUrl: current.baseUrl.trim() || undefined,
 		});
 	};
+	const defaultSetupChecks = (current: RunDraft): PreflightCheck[] => collectSetupChecks({
+		workspace: resolve(current.workspace.trim() || process.cwd()),
+		stateDir: current.stateDir.trim() ? resolve(current.stateDir.trim()) : undefined,
+		graderDir: current.graderDir.trim() ? resolve(current.graderDir.trim()) : undefined,
+		skillsDir: current.skills.trim() ? resolve(current.skills.trim()) : undefined,
+		sandbox: current.sandbox !== "none",
+		needsTmux: true,
+		network: current.network,
+		model: current.model.trim() || undefined,
+		baseUrl: current.baseUrl.trim() || undefined,
+		probeBwrap: true,
+	});
 	const services: TuiServices = {
 		launch: launchInTmux, list: listArkaRuns, attach: attachArkaRun, stop: stopArkaRun, steer: steerArkaRun, capture: captureArkaRun,
-		preflight: defaultPreflight, listModels: listKnownModels, createScratch: () => createScratchWorkspace(),
+		preflight: defaultPreflight, setupChecks: defaultSetupChecks, listModels: listKnownModels,
+		saveDefaultModel: saveDefaultPiModel, createScratch: () => createScratchWorkspace(),
 		...options.services,
 	};
 	const style = (code: string) => (text: string) => process.env.NO_COLOR ? text : `\x1b[${code}m${text}\x1b[0m`;
@@ -263,7 +279,7 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 				else back();
 			} catch (error) { notice = color.error(errorText(error)); back(); }
 		};
-		const chooseModel = (field: "model" | "judgeModel", title: string, back: () => void) => {
+		const chooseModel = (field: "model" | "judgeModel", title: string, back: () => void, persistDefault = false) => {
 			screen(title, new Text(color.muted("Loading Pi models…"), 1, 0), "Esc cancel");
 			void services.listModels().then((models) => {
 				if (finished) return;
@@ -274,6 +290,25 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 				const framedSearch = frameInput(search, "Filter models");
 				let list!: SelectList;
 				let choices = new Map<string, () => void>();
+				const applySelectedModel = (ref: string) => {
+					draft[field] = ref;
+					if (persistDefault && field === "model" && ref.includes("/")) {
+						const slash = ref.indexOf("/");
+						const provider = ref.slice(0, slash), id = ref.slice(slash + 1);
+						void services.saveDefaultModel(provider, id).then(() => {
+							if (finished) return;
+							notice = color.success(`Saved ${ref} as your default model.`);
+							back();
+						}, (error) => {
+							if (finished) return;
+							notice = color.warning(`Selected ${ref} for this run (could not save Pi default: ${errorText(error)}).`);
+							back();
+						});
+						return;
+					}
+					notice = "";
+					back();
+				};
 
 				const rebuildList = () => {
 					const query = search.getValue().trim();
@@ -292,12 +327,10 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 					for (const m of matched) {
 						const tags = [m.configured ? "ready" : "needs auth", m.vision ? "vision" : undefined, m.reasoning ? "reasoning" : undefined].filter(Boolean).join(" · ");
 						const currentMark = draft[field]?.trim() === m.ref ? " (current)" : "";
-						actions.push(item(`${m.configured ? m.ref : color.muted(m.ref)}${currentMark}`, () => {
-							draft[field] = m.ref; notice = ""; back();
-						}, tags));
+						actions.push(item(`${m.configured ? m.ref : color.muted(m.ref)}${currentMark}`, () => applySelectedModel(m.ref), tags));
 					}
 					if (query) {
-						actions.push(item(`Use “${query}”`, () => { draft[field] = query; notice = ""; back(); }, "Use typed model ID"));
+						actions.push(item(`Use “${query}”`, () => applySelectedModel(query), "Use typed model ID"));
 					}
 					choices = new Map(actions.map((a, i) => [String(i), a.select]));
 					const items: SelectItem[] = actions.map((a, i) => ({ value: String(i), label: a.label, description: a.description }));
@@ -353,6 +386,62 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 				edit(field, title, back, "Enter save · Esc cancel");
 			});
 		};
+		function setup(back: () => void = home) {
+			let checks: PreflightCheck[] = [];
+			try { checks = services.setupChecks(draft); }
+			catch (error) { checks = [{ name: "setup", ok: false, detail: errorText(error) }]; }
+
+			const requiredFailures = checks.filter((c) => !c.ok && !c.optional);
+			const allReady = requiredFailures.length === 0;
+			const checklistLines: string[] = [
+				allReady
+					? color.success("✓ Everything required is set up — you're ready to run Arka.")
+					: color.warning(`${requiredFailures.length === 1 ? "1 required item needs" : `${requiredFailures.length} required items need`} attention before starting a run:`),
+				"",
+			];
+			for (const check of checks) {
+				const mark = check.ok ? color.success("✓") : check.optional ? color.muted("○") : color.error("✗");
+				const label = check.ok ? check.name : check.optional ? color.muted(check.name) : color.error(check.name);
+				checklistLines.push(`${mark} ${label} ${color.muted("—")} ${check.detail}`);
+				if (!check.ok && check.fix) {
+					checklistLines.push(`  ${color.muted("→")} ${check.optional ? color.muted(check.fix) : check.fix}`);
+				}
+			}
+
+			const actions: Action[] = [];
+			const modelFailed = requiredFailures.some((c) => c.name === "model");
+			const workspaceFailed = requiredFailures.some((c) => c.name === "workspace");
+			const sandboxFailed = requiredFailures.some((c) => c.name === "platform" || c.name === "bubblewrap" || c.name === "flock");
+
+			if (modelFailed) {
+				actions.push(item(color.accent("Pick default model"), () => chooseModel("model", "Choose default model", () => setup(back), true), "Choose from Pi's registry and save as default"));
+			}
+			if (workspaceFailed) {
+				actions.push(item(color.accent("Create scratch workspace"), () => useScratch(() => setup(back)), "Creates a fresh folder in ~/arka-work/"));
+				actions.push(item("Enter workspace path…", () => edit("workspace", "Workspace directory", () => setup(back)), "Choose an existing project folder"));
+			}
+			if (sandboxFailed && draft.sandbox !== "none") {
+				actions.push(item(color.warning("Use host tools (--no-sandbox)"), () => {
+					draft.sandbox = "none";
+					notice = color.warning("Switched this session to --no-sandbox (host tools without bubblewrap).");
+					setup(back);
+				}, "Run without bubblewrap (macOS / containers)"));
+			}
+			if (!modelFailed) {
+				actions.push(item("Change default model", () => chooseModel("model", "Choose default model", () => setup(back), true), summary(draft.model, "Pi default")));
+			}
+			actions.push(item("Re-check setup", () => { notice = ""; setup(back); }, "Run all checks again"));
+			actions.push(item(allReady ? color.success("Continue to dashboard") : "Back", () => { notice = ""; back(); }));
+
+			const body = new Container();
+			body.addChild(new Text(checklistLines.join("\n"), 1, 0));
+			body.addChild(divider("Actions"));
+			const list = actionList(actions, () => { notice = ""; back(); }, Math.min(8, actions.length));
+			body.addChild(list);
+			screen("Setup", body, "↑/↓ select · Enter run action · Esc back · Ctrl-C exit UI");
+			tui.setFocus(list);
+		}
+
 		const summary = (value: string | undefined, fallback = "Not set") => (value ?? "").replace(/\s+/g, " ").trim() || fallback;
 		const presetLabel = () => selectedPreset && presetMatchesDraft({ draft, preset: selectedPreset }) ? selectedPreset.name : "Custom";
 		function selectDefaultPreset() {
@@ -361,6 +450,13 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			const badWs = workspaceError(draft.workspace);
 			if (badWs && !notice) {
 				notice = color.warning(`${badWs} Use /scratch to create one or /workspace to choose a folder.`);
+			} else if (!notice && (!options.services?.launch || options.services?.setupChecks)) {
+				try {
+					const missing = services.setupChecks(draft).filter((c) => !c.ok && !c.optional);
+					if (missing.length) {
+						notice = color.warning(`Setup check: ${missing.map((c) => c.name).join(", ")} need attention — run /setup.`);
+					}
+				} catch {}
 			}
 		}
 
@@ -369,6 +465,7 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			{ name: "preset", description: "Load a run configuration", run: () => choosePreset(home) },
 			{ name: "settings", description: "Change model, time limits, and tools", run: form },
 			{ name: "runs", description: "Watch runs and read their results", run: runs },
+			{ name: "setup", description: "Check prerequisites, model, and workspace", run: () => setup(home) },
 			{ name: "model", description: "Pick the model from Pi's registry", run: () => chooseModel("model", "Model", home) },
 			{ name: "scratch", description: "Create a fresh scratch workspace in ~/arka-work", run: () => useScratch(home) },
 			{ name: "save", description: "Save this configuration as a preset", run: () => savePreset(home) },
@@ -685,6 +782,11 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 		});
 		process.once("SIGTERM", finish);
 		function cleanup() { stopWatching(); removeInput(); process.removeListener("SIGTERM", finish); tui.stop(); }
-		try { selectDefaultPreset(); home(); tui.start(); } catch (error) { cleanup(); reject(error); }
+		try {
+			selectDefaultPreset();
+			if (options.initialScreen === "setup") setup(home);
+			else home();
+			tui.start();
+		} catch (error) { cleanup(); reject(error); }
 	});
 }

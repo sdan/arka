@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { getExaApiKey } from "./credentials.ts";
 import { isInside, STATE_ROOT, workspaceStateDir } from "./state.ts";
 
 export interface PreflightCheck {
@@ -19,6 +20,8 @@ export interface PreflightCheck {
 	ok: boolean;
 	detail: string;
 	fix?: string;
+	/** Optional capability (never blocks launching a run, shown as info in `/setup` and `doctor`). */
+	optional?: boolean;
 }
 
 export interface WorkspaceValidationOptions {
@@ -310,14 +313,76 @@ export function formatPreflightFailures(checks: readonly PreflightCheck[]): stri
 	return lines.join("\n");
 }
 
-/** Format a full `arka doctor` checklist. */
+/** Format a full `arka doctor` / `/setup` checklist. */
 export function formatDoctorReport(checks: readonly PreflightCheck[]): string {
 	const lines: string[] = [];
 	for (const check of checks) {
-		lines.push(`${check.ok ? "✓" : "✗"} ${check.name}: ${check.detail}`);
+		const mark = check.ok ? "✓" : check.optional ? "○" : "✗";
+		lines.push(`${mark} ${check.name}: ${check.detail}`);
 		if (!check.ok && check.fix) lines.push(`  → ${check.fix}`);
 	}
 	return lines.join("\n");
+}
+
+/** Collect the full interactive setup/doctor checklist (prerequisites, model, workspace, optional web search). */
+export function collectSetupChecks(options: {
+	workspace: string;
+	stateDir?: string;
+	graderDir?: string;
+	skillsDir?: string;
+	sandbox: boolean;
+	needsTmux: boolean;
+	network?: "none" | "host";
+	model?: string;
+	baseUrl?: string;
+	probeBwrap?: boolean;
+	env?: NodeJS.ProcessEnv;
+	settings?: Pick<SettingsManager, "getDefaultProvider" | "getDefaultModel">;
+}): PreflightCheck[] {
+	const checks: PreflightCheck[] = [
+		...checkPrerequisites({
+			sandbox: options.sandbox,
+			needsTmux: options.needsTmux,
+			network: options.network,
+			probeBwrap: options.probeBwrap ?? true,
+			env: options.env,
+		}),
+		checkDefaultModelConfigured({ model: options.model, baseUrl: options.baseUrl, settings: options.settings }),
+	];
+	try {
+		const validated = validateWorkspace(options.workspace, {
+			stateDir: options.stateDir,
+			graderDir: options.graderDir,
+			skillsDir: options.skillsDir,
+		});
+		checks.push({ name: "workspace", ok: true, detail: validated.workspace });
+	} catch (error) {
+		checks.push({
+			name: "workspace",
+			ok: false,
+			detail: error instanceof Error ? error.message : String(error),
+			fix: "Run from a project subfolder, pass -w DIR, or use --scratch / /scratch.",
+		});
+	}
+	let exaReady = false;
+	try { exaReady = Boolean(getExaApiKey(options.env)); } catch {}
+	checks.push(exaReady
+		? { name: "web search", ok: true, optional: true, detail: "Exa API key configured (optional)" }
+		: {
+			name: "web search",
+			ok: false,
+			optional: true,
+			detail: "not configured (optional — only needed for --web-search / Deep research)",
+			fix: "Save key in ~/.config/arka/exa-api-key (chmod 600) or export EXA_API_KEY.",
+		});
+	return checks;
+}
+
+/** Save a default provider/model into Pi's global settings (`~/.pi/agent/settings.json`). */
+export async function saveDefaultPiModel(provider: string, modelId: string): Promise<void> {
+	const settings = SettingsManager.create(homedir(), getAgentDir(), { projectTrusted: false });
+	settings.setDefaultModelAndProvider(provider, modelId);
+	await settings.flush();
 }
 
 /** Run workspace, prerequisite, and model checks upfront; throw a single actionable error if anything fails. */

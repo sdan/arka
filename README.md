@@ -5,7 +5,8 @@ Agent harness for Pi: timed agent generations with notebook handoffs, read-only 
 Run `arka` to open the terminal dashboard: choose a workspace and settings, then type a task and press Enter to start a run. The run list lets you watch, steer, or stop existing runs. You can also launch from the command line:
 
 ```sh
-arka doctor                                                   # check bwrap, fd, rg, tmux, model, workspace
+arka setup                                                    # interactive checklist & quick-fix setup
+arka doctor                                                   # non-interactive prerequisite check
 arka "Summarize the test failures and fix the regression"
 arka -w ~/my-project "Implement the parser and add unit tests"
 arka --scratch "Prototype the CLI tool"                       # creates a fresh workspace in ~/arka-work
@@ -14,7 +15,7 @@ arka --config run.yaml
 arka suite experiment.yaml
 ```
 
-The console uses [Pi's terminal components](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/tui.md), with a task prompt and slash commands inspired by [OpenCode](https://opencode.ai/docs/tui/). Type a task and press Enter to launch it in tmux. Use `/workspace` to change the target directory, `/scratch` to create a fresh scratch workspace in `~/arka-work`, `/model` to pick from Pi's model registry, `/settings` for run options, `/preset` for saved configurations, and `/runs` to preview output, attach, steer, or stop. `/quit` closes the console while background runs continue. If launched from an unusable directory such as `$HOME`, the console warns immediately and offers a one-click scratch workspace before starting.
+The console uses [Pi's terminal components](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/tui.md), with a task prompt and slash commands inspired by [OpenCode](https://opencode.ai/docs/tui/). Type a task and press Enter to launch it in tmux. Use `/setup` to verify prerequisites and configure a default model or scratch workspace, `/workspace` to change the target directory, `/scratch` to create a fresh scratch workspace in `~/arka-work`, `/model` to search and pick from Pi's model registry, `/settings` for run options, `/preset` for saved configurations, and `/runs` to preview output, attach, steer, or stop. `/quit` closes the console while background runs continue. If launched from an unusable directory such as `$HOME`, or if prerequisites/model aren't configured yet, the console warns immediately and points you to `/setup`.
 
 Type `/` to see commands and descriptions. Arrow keys select a suggestion, Tab completes it, Enter opens it, and Escape dismisses the menu. Alt+Enter adds a line to your task; pasting preserves multiple lines. Up/Down recall submitted tasks while this UI stays open. `/start` can run the last task again. If launch fails, your task remains in the editor.
 

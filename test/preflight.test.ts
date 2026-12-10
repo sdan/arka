@@ -329,3 +329,78 @@ test("TUI guards unusable workspaces with one-click scratch creation and provide
 		await closed;
 	}
 });
+
+test("TUI /setup checklist displays status boxes, guides quick fixes (model, scratch, --no-sandbox), and confirms when ready", { timeout: 15_000 }, async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "arka-tui-setup-")));
+	const scratchDir = join(root, "scratch-ws");
+	mkdirSync(scratchDir);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const savedDefaults: [string, string][] = [];
+	const terminal = new FakeTerminal();
+	const closed = openArkaTui({
+		workspace: "/",
+		initialScreen: "setup",
+		terminal,
+		services: {
+			launch: () => "arka-unused-00000000",
+			list: () => [],
+			attach() {},
+			stop() {},
+			steer() {},
+			capture: () => "",
+			createScratch: () => scratchDir,
+			saveDefaultModel: async (provider, id) => { savedDefaults.push([provider, id]); },
+			listModels: async () => [
+				{ ref: "anthropic/claude-opus-4-6", provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus", configured: true, vision: true, reasoning: true },
+			],
+			setupChecks: (draft) => [
+				draft.sandbox === "none"
+					? { name: "sandbox", ok: true, detail: "disabled (--no-sandbox)" }
+					: { name: "platform", ok: false, detail: "requires Linux", fix: "Pass --no-sandbox" },
+				{ name: "fd", ok: true, detail: "/usr/bin/fd" },
+				{ name: "ripgrep", ok: true, detail: "/usr/bin/rg" },
+				draft.model
+					? { name: "model", ok: true, detail: draft.model }
+					: { name: "model", ok: false, detail: "No default model configured", fix: "Pick one" },
+				draft.workspace === scratchDir
+					? { name: "workspace", ok: true, detail: scratchDir }
+					: { name: "workspace", ok: false, detail: "Cannot use /", fix: "Use /scratch" },
+				{ name: "web search", ok: false, optional: true, detail: "not configured (optional)" },
+			],
+		},
+	});
+
+	try {
+		// Initially 3 required items need attention; optional web search does not count as required.
+		const initial = await waitForScreen(terminal, /3 required items need attention/);
+		assert.match(initial, /Pick default model/);
+		assert.match(initial, /Create scratch workspace/);
+		assert.match(initial, /Use host tools \(--no-sandbox\)/);
+
+		// 1. Pick default model -> saves default to Pi settings and resolves model check.
+		terminal.resetOutput();
+		terminal.send("\r"); // first action: Pick default model
+		await waitForScreen(terminal, /anthropic\/claude-opus-4-6/);
+		terminal.resetOutput();
+		terminal.send("opus");
+		terminal.send("\r");
+		await waitForScreen(terminal, /2 required items need attention/);
+		assert.deepEqual(savedDefaults, [["anthropic", "claude-opus-4-6"]]);
+
+		// 2. Create scratch workspace -> resolves workspace check.
+		terminal.resetOutput();
+		terminal.send("\r"); // now first action: Create scratch workspace
+		await waitForScreen(terminal, /1 required item needs attention/);
+
+		// 3. Switch to host tools (--no-sandbox) -> all required checks pass!
+		terminal.resetOutput();
+		terminal.send("\r"); // now first action: Use host tools (--no-sandbox)
+		const ready = await waitForScreen(terminal, /Everything required is set up/);
+		assert.match(ready, /Continue to dashboard/);
+		assert.match(ready, /○ web search/);
+	} finally {
+		if (terminal.started) terminal.send("\x03");
+		await closed;
+	}
+});

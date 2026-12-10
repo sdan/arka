@@ -2,7 +2,7 @@
 
 Run `arka` or `arka ui` to open the terminal dashboard. Its settings apply to the next run. Command-line runs remain available, and `arka --help` lists their flags.
 
-Choose the workspace and settings, then type a task and press Enter to launch it in a new tmux session. `/workspace` sets the target directory (default: current directory), `/scratch` creates a fresh workspace in `~/arka-work`, `/model` picks a model from Pi's registry, `/preset` loads a configuration, `/save` saves the current configuration under a name, `/settings` edits the next run, `/runs` shows live output and watch/stop controls, and `/quit` closes the dashboard. `/start` runs the last task again.
+Choose the workspace and settings, then type a task and press Enter to launch it in a new tmux session. `/setup` runs a live checklist of prerequisites, model, and workspace (with one-click fixes or confirmation that everything is ready), `/workspace` sets the target directory (default: current directory), `/scratch` creates a fresh workspace in `~/arka-work`, `/model` searches and picks a model from Pi's registry, `/preset` loads a configuration, `/save` saves the current configuration under a name, `/settings` edits the next run, `/runs` shows live output and watch/stop controls, and `/quit` closes the dashboard. `/start` runs the last task again.
 
 Type `/` for command suggestions with descriptions. Use Up/Down to select, Tab to complete without executing, Enter to open, or Escape to dismiss. Alt+Enter inserts a newline. Up/Down recall submitted tasks while the dashboard stays open; launch failures leave the task in the editor.
 
@@ -42,7 +42,8 @@ arka -w ~/my-project --sandbox-network host "Fetch the latest spec and update th
 
 | Setting | Flag or input | Default / meaning |
 |---|---|---|
-| Diagnostics | `arka doctor` | Check platform, `bwrap` namespace probe, `fd`/`fdfind`, `rg`, `flock`, `tmux`, default model, and workspace safety. |
+| Interactive setup | `arka setup` / `/setup` | Interactive checklist showing `✓`/`✗` boxes for every prerequisite, default model, workspace, and optional Exa key — with quick-fix actions or confirmation that you're ready. |
+| Diagnostics | `arka doctor` | Non-interactive check of platform, `bwrap` namespace probe, `fd`/`fdfind`, `rg`, `flock`, `tmux`, default model, and workspace safety. |
 | YAML run config | `--config FILE` | Load run settings from YAML (paths resolve relative to the YAML file; CLI flags override YAML). |
 | Experiment suite | `arka suite FILE` | Run a YAML batch/matrix of trials (`--concurrency`, `--output`, `--foreground`, `--no-sandbox`, `--filter`, `--dry-run`) and write `results.jsonl`, `summary.md`, `report.html`. |
 | Regenerate report | `arka report DIR` | Regenerate `summary.md` and `report.html` for a suite output directory or single run `stateDir`. |

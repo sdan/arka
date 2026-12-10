@@ -13,10 +13,10 @@ import {
 	assertLaunchReady,
 	checkDefaultModelConfigured,
 	checkPrerequisites,
+	collectSetupChecks,
 	createScratchWorkspace,
 	formatDoctorReport,
 	formatPreflightFailures,
-	validateWorkspace,
 } from "./preflight.ts";
 import { regenerateReportFromDir } from "./report.ts";
 import { runSuite } from "./suite.ts";
@@ -30,6 +30,7 @@ const USAGE = `arka: agent harness for Pi (timed agent generations with notebook
 
 usage: arka                              open the dashboard
        arka ui                           open the dashboard explicitly
+       arka setup                        open interactive setup checklist (or print checklist when non-TTY)
        arka doctor                       check prerequisites (bubblewrap, fd, rg, tmux, model, workspace)
        arka "<task>"                     run in the current directory
        arka -w DIR "<task>"              run in DIR
@@ -135,37 +136,30 @@ if (flags.help) {
 	process.exit(0);
 }
 
-// Subcommand: `arka doctor`
-if (positionals.length === 1 && positionals[0] === "doctor" && flags.task === undefined && !flags["task-file"] && !flags.config) {
+// Subcommand: `arka setup` (interactive checklist in TTY, plain report in non-TTY) or `arka doctor` (always plain report)
+if (positionals.length === 1 && (positionals[0] === "doctor" || positionals[0] === "setup") && flags.task === undefined && !flags["task-file"] && !flags.config) {
+	if (positionals[0] === "setup" && process.stdin.isTTY && process.stdout.isTTY) {
+		const { openArkaTui } = await import("./tui.ts");
+		const ws = flags.scratch ? createScratchWorkspace() : (flags.workspace ? resolve(flags.workspace) : undefined);
+		await openArkaTui({ workspace: ws, initialScreen: "setup" });
+		process.exit(0);
+	}
 	const network = (flags["sandbox-network"] ?? "none") as "none" | "host";
 	if (network !== "none" && network !== "host") throw new Error("--sandbox-network must be none or host");
-	const checks = [
-		...checkPrerequisites({
-			sandbox: !flags["no-sandbox"],
-			needsTmux: !flags.foreground,
-			network,
-			probeBwrap: true,
-		}),
-		checkDefaultModelConfigured({ model: flags.model, baseUrl: flags["base-url"] }),
-	];
-	const targetWs = flags.workspace ? resolve(flags.workspace) : resolve(process.cwd());
-	try {
-		const validated = validateWorkspace(targetWs, {
-			stateDir: flags["state-dir"] ? resolve(flags["state-dir"]) : undefined,
-			graderDir: flags["grader-dir"] ? resolve(flags["grader-dir"]) : undefined,
-			skillsDir: flags.skills ? resolve(flags.skills) : undefined,
-		});
-		checks.push({ name: "workspace", ok: true, detail: validated.workspace });
-	} catch (error) {
-		checks.push({
-			name: "workspace",
-			ok: false,
-			detail: error instanceof Error ? error.message : String(error),
-			fix: "Run from a project subfolder, pass -w DIR, or use --scratch.",
-		});
-	}
+	const checks = collectSetupChecks({
+		workspace: flags.workspace ? resolve(flags.workspace) : resolve(process.cwd()),
+		stateDir: flags["state-dir"] ? resolve(flags["state-dir"]) : undefined,
+		graderDir: flags["grader-dir"] ? resolve(flags["grader-dir"]) : undefined,
+		skillsDir: flags.skills ? resolve(flags.skills) : undefined,
+		sandbox: !flags["no-sandbox"],
+		needsTmux: !flags.foreground,
+		network,
+		model: flags.model,
+		baseUrl: flags["base-url"],
+		probeBwrap: true,
+	});
 	console.log(formatDoctorReport(checks));
-	process.exit(checks.every((c) => c.ok) ? 0 : 1);
+	process.exit(checks.every((c) => c.ok || c.optional) ? 0 : 1);
 }
 
 // Subcommand: `arka suite <experiment.yaml>`
