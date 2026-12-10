@@ -1,0 +1,17 @@
+{
+  // Node runs src/*.ts directly (type stripping), so tsc is only a checker:
+  // erasableSyntaxOnly forbids TS-only runtime syntax (enums, parameter properties) that Node can't strip.
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src", "test"]
+}
