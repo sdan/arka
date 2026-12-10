@@ -97,7 +97,7 @@ matrix:
       vision: true
 ```
 
-Each trial gets an isolated workspace copy (`copy_workspace: true` by default) and its own `stateDir`. By default (`mode: tmux`), trials launch as detached tmux runs so `arka` (the dashboard) monitors them live and lets you attach, steer, or stop any trial mid-suite; use `--foreground` (or `mode: headless`) for direct child processes without tmux, and `--dry-run` to preview expanded trials. As trials finish, Arka writes `results.jsonl`, `summary.md`, and a self-contained static `report.html` into the suite output directory. Regenerate reports anytime with `arka report DIR`.
+Each trial gets an isolated workspace copy (`copy_workspace: true` by default) and its own `stateDir`. By default (`mode: tmux`), trials launch as detached tmux runs so `arka` (the dashboard) monitors them live and lets you attach, steer, or stop any trial mid-suite; use `--foreground` (or `mode: headless`) for direct child processes without tmux, and `--dry-run` to preview expanded trials. As trials finish, Arka writes `results.jsonl`, `summary.md`, and a self-contained static `report.html` into the suite output directory. Regenerate reports anytime with `arka report DIR`. See [YAML configs and field reference](CONFIGURATION.md#yaml-configs---config-and-arka-suite) and starter templates in [examples/run.yaml](examples/run.yaml) and [examples/suite.yaml](examples/suite.yaml).
 
 ### When the agent needs you
 

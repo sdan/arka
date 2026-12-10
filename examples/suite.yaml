@@ -1,0 +1,55 @@
+# Multi-trial experiment suite template
+# Usage:
+#   arka suite examples/suite.yaml --dry-run
+#   arka suite examples/suite.yaml
+#   arka suite examples/suite.yaml --concurrency 4 --filter "sonnet"
+#   arka report ./runs/example-eval
+#
+# Relative paths resolve against this file's directory.
+
+name: example-eval
+concurrency: 2                     # max parallel trials
+output: ./runs/example-eval        # writes suite.json, results.jsonl, summary.md, report.html
+mode: tmux                         # `tmux` (monitor live via `arka`) or `headless`
+copy_workspace: true               # isolate each trial in <output>/trials/<id>/workspace
+repeat: 1                          # set >1 for pass@k repeats (__r1, __r2, ...)
+
+defaults:
+  gen_minutes: 45
+  max_generations: 3
+  total_minutes: 135
+  sandbox: bwrap                   # use `none` for macOS or containers without user namespaces
+  sandbox_network: none
+  judge_model: anthropic/claude-opus-4-6
+
+# Explicit runs (optional — can be used alone or alongside `matrix`):
+# runs:
+#   - name: smoke-check
+#     workspace: ./fixtures/repo-a
+#     task: "Fix the failing parser test."
+#     model: anthropic/claude-sonnet-4-6
+#     check: pytest -q
+
+# Cartesian product: every task x every variant (layering: defaults -> task -> variant -> CLI flags)
+matrix:
+  tasks:
+    - name: fix-parser
+      workspace: ./fixtures/repo-a
+      task: "Fix the failing parser tests and document the edge case."
+      check: pytest -q
+
+    - name: visual-report
+      workspace: ./fixtures/repo-b
+      task: "Generate out/chart.png and summarize the findings in report.md."
+      judge_prompt: "Inspect out/chart.png with read and verify axes and labels are legible."
+
+  variants:
+    - name: sonnet
+      model: anthropic/claude-sonnet-4-6
+      thinking: high
+
+    - name: local-vlm
+      base_url: http://127.0.0.1:8001/v1
+      model: qwen-vl
+      api_key_env: LOCAL_VLLM_KEY
+      vision: true
