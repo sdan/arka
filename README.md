@@ -5,14 +5,16 @@ Agent harness for Pi: timed agent generations with notebook handoffs, read-only 
 Run `arka` to open the terminal dashboard: choose a workspace and settings, then type a task and press Enter to start a run. The run list lets you watch, steer, or stop existing runs. You can also launch from the command line:
 
 ```sh
+arka doctor                                                   # check bwrap, fd, rg, tmux, model, workspace
 arka "Summarize the test failures and fix the regression"
 arka -w ~/my-project "Implement the parser and add unit tests"
+arka --scratch "Prototype the CLI tool"                       # creates a fresh workspace in ~/arka-work
 arka -w ~/my-project --task-file TASK.md
 arka --config run.yaml
 arka suite experiment.yaml
 ```
 
-The console uses [Pi's terminal components](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/tui.md), with a task prompt and slash commands inspired by [OpenCode](https://opencode.ai/docs/tui/). Type a task and press Enter to launch it in tmux. Use `/workspace` to change the target directory, `/settings` for run options, `/preset` for saved configurations, and `/runs` to preview output, attach, steer, or stop. `/quit` closes the console while background runs continue.
+The console uses [Pi's terminal components](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/tui.md), with a task prompt and slash commands inspired by [OpenCode](https://opencode.ai/docs/tui/). Type a task and press Enter to launch it in tmux. Use `/workspace` to change the target directory, `/scratch` to create a fresh scratch workspace in `~/arka-work`, `/model` to pick from Pi's model registry, `/settings` for run options, `/preset` for saved configurations, and `/runs` to preview output, attach, steer, or stop. `/quit` closes the console while background runs continue. If launched from an unusable directory such as `$HOME`, the console warns immediately and offers a one-click scratch workspace before starting.
 
 Type `/` to see commands and descriptions. Arrow keys select a suggestion, Tab completes it, Enter opens it, and Escape dismisses the menu. Alt+Enter adds a line to your task; pasting preserves multiple lines. Up/Down recall submitted tasks while this UI stays open. `/start` can run the last task again. If launch fails, your task remains in the editor.
 
@@ -113,6 +115,6 @@ The small PRO-LONG recorder and skill are bundled from upstream commit `9d2f2d46
 
 Agent tools have the full selected workspace and no network by default. `--sandbox-network host` lets their commands use this computer's network, including Internet destinations, local network services, and localhost. Model API calls happen outside that tool sandbox. Advanced web search is separate: enable it in settings or with `--web-search`. Arka automatically reads its key from `~/.config/arka/exa-api-key`; an exported `EXA_API_KEY` takes precedence. The saved file contains only the key and should have permissions `600`. Arka honors `XDG_CONFIG_HOME` and does not load workspace `.env` files. API keys you want the agent's own commands to use go in `~/.config/arka/agent-env/shared.env`; see [CONFIGURATION.md](CONFIGURATION.md#api-keys-for-the-agent).
 
-The engine requires Linux bubblewrap, plus tmux for the default detached launch. Notebooks and transcripts live under `~/.local/state/arka/`, outside every workspace.
+Default sandboxed runs require Linux `bubblewrap`, `fd-find`/`fd`, and `ripgrep`, plus `tmux` for detached launches. Arka verifies these (including a bubblewrap namespace probe, workspace safety, and model configuration) before creating a tmux session, and `arka doctor` runs the full checklist on demand. On macOS, Docker containers without user namespaces, or dedicated boxes where you don't want `bubblewrap`, pass `--no-sandbox` (or `sandbox: none` in YAML) to run Pi's tools directly on the host. Notebooks and transcripts live under `~/.local/state/arka/`, outside every workspace.
 
 See [all settings](CONFIGURATION.md), or use `arka --help`. See [ARCHITECTURAL.md](ARCHITECTURAL.md) for the loop and runtime details.

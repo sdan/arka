@@ -93,9 +93,13 @@ test("failed tmux launch removes its payload and only its own session", () => {
 
 test("CLI starts detached by default and hands off a task file without resolving a model (stubbed tmux)", { timeout: 30_000 }, () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "arka-tmux-cli-")));
-	const workspace = join(root, "ws-alpha");
+	const workspace = join(root, "ws-alpha"), fakeBin = join(root, "bin");
 	const report = join(root, "report.json"), printed = join(root, "printed.txt"), taskFile = join(root, "task instructions.md"), wrapper = join(root, "wrapper.mjs");
 	mkdirSync(workspace);
+	mkdirSync(fakeBin);
+	for (const bin of ["fd", "rg", "tmux"]) {
+		writeFileSync(join(fakeBin, bin), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	}
 	writeFileSync(taskFile, task);
 	writeFileSync(wrapper, `import cp from 'node:child_process';
 import fs from 'node:fs';
@@ -113,13 +117,13 @@ cp.spawnSync = (command, args) => {
 };
 syncBuiltinESMExports();
 console.log = (...args) => fs.appendFileSync(${JSON.stringify(printed)}, args.join(' ') + '\\n');
-process.argv = [process.execPath, ${JSON.stringify(cli)}, '-w', ${JSON.stringify(workspace)}, '--task-file', ${JSON.stringify(taskFile)}, '--model', 'invalid-fixture-model', '--web-search'];
+process.argv = [process.execPath, ${JSON.stringify(cli)}, '-w', ${JSON.stringify(workspace)}, '--no-sandbox', '--task-file', ${JSON.stringify(taskFile)}, '--model', 'invalid-fixture-model', '--web-search'];
 await import(pathToFileURL(${JSON.stringify(cli)}).href);
 `);
 	try {
 		const child = spawnSync(process.execPath, [wrapper], {
 			cwd: root, encoding: "utf8", timeout: 25_000,
-			env: { ...process.env, HOME: root, PI_CODING_AGENT_DIR: join(root, "agent"), EXA_API_KEY: "fixture-search-key" },
+			env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}`, HOME: root, PI_CODING_AGENT_DIR: join(root, "agent"), EXA_API_KEY: "fixture-search-key" },
 		});
 		assert.equal(child.status, 0, child.stderr || child.error?.message || "CLI fixture failed");
 		const output = readFileSync(printed, "utf8");
@@ -131,6 +135,7 @@ await import(pathToFileURL(${JSON.stringify(cli)}).href);
 		assert.equal(payload.exa, "fixture-search-key");
 		assert.equal(payload.argv[0], cli);
 		assert.ok(payload.argv.includes("--foreground"));
+		assert.ok(payload.argv.includes("--no-sandbox"));
 		assert.ok(!payload.argv.includes("--task-file"));
 		assert.ok(payload.argv.includes(`--workspace=${workspace}`));
 		assert.equal(payload.argv.at(-1), `--task=${task}`);

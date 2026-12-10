@@ -50,7 +50,7 @@ import {
 import { CONTINUE_PROMPT, generationBrief, HANDOFF_PROMPT, rejectedPrompt, withOperatorMessage } from "./prompts.ts";
 import { reviewClaim } from "./review.ts";
 import { webSearchExtension } from "./web-search.ts";
-import { HISTORY_PATH, SANDBOX_TOOLS, ToolSandbox, type SandboxOptions } from "./sandbox.ts";
+import { SANDBOX_TOOLS, ToolSandbox, type SandboxOptions } from "./sandbox.ts";
 import { lockState, prepareStateDirectory } from "./state.ts";
 import { HISTORY_SKILL_DIR, prolongExtension } from "./prolong.ts";
 
@@ -135,7 +135,11 @@ export async function runHarness(cfg: HarnessConfig): Promise<HarnessResult> {
 	try {
 		sandbox = new ToolSandbox(cfg.workspace, cfg.stateDir, { ...cfg.sandbox, skillsDir: cfg.skillsDir });
 		await sandbox.initialize();
-		cfg.log(`[arka] sandbox ready; network=${cfg.sandbox?.network ?? "none"}; state=${cfg.stateDir}`);
+		if (sandbox.mode === "none") {
+			cfg.log(`[arka] WARNING: --no-sandbox enabled; agent tools and checks run directly on the host. state=${cfg.stateDir}`);
+		} else {
+			cfg.log(`[arka] sandbox ready; network=${cfg.sandbox?.network ?? "none"}; state=${cfg.stateDir}`);
+		}
 		return await runLineage(cfg, sandbox);
 	} finally {
 		sandbox?.dispose();
@@ -265,7 +269,8 @@ async function runLineage(cfg: HarnessConfig, sandbox: ToolSandbox): Promise<Har
 				notebook: renderNotebook(lineage),
 				check: cfg.checkCommand,
 				judge: hasExplicitJudge,
-				transcriptsPath: HISTORY_PATH,
+				transcriptsPath: sandbox.transcriptsPath,
+				historyLogPath: sandbox.historyLogPath,
 			});
 			control.updateStatus({
 				generation: currentGen,

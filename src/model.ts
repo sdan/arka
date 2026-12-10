@@ -68,6 +68,32 @@ export async function resolveModels(
 	return { modelRuntime, model, judgeModel };
 }
 
+export interface ModelOption {
+	ref: string;
+	provider: string;
+	id: string;
+	name: string;
+	configured: boolean;
+	vision: boolean;
+	reasoning: boolean;
+}
+
+/** List all models Pi knows offline, putting providers with configured credentials first. */
+export async function listKnownModels(): Promise<ModelOption[]> {
+	const runtime = await ModelRuntime.create({ refreshOnCreate: false });
+	const models = runtime.getModels().map((m) => ({
+		ref: `${m.provider}/${m.id}`,
+		provider: m.provider,
+		id: m.id,
+		name: m.name || m.id,
+		configured: runtime.hasConfiguredAuth(m.provider),
+		vision: m.input.includes("image"),
+		reasoning: Boolean(m.reasoning),
+	}));
+	models.sort((a, b) => Number(b.configured) - Number(a.configured) || a.ref.localeCompare(b.ref));
+	return models;
+}
+
 function mustGet(runtime: ModelRuntime, provider: string, id: string) {
 	const model = runtime.getModel(provider, id);
 	if (!model) throw new Error(`Unknown model ${provider}/${id}. List Pi's models with: npx pi --list-models`);

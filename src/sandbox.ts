@@ -1,18 +1,28 @@
-/** Linux tool isolation: no host-tool fallback, no workspace-supplied policy, no host environment inheritance. */
+/**
+ * Tool execution boundary:
+ *   - default (`mode: "bwrap"`): hardened Linux bubblewrap isolation with no host-tool fallback or host env inheritance
+ *   - explicit opt-out (`mode: "none"` via `--no-sandbox`): runs Pi's built-in tools and checks directly on the host
+ *     (for macOS, containers without user namespaces, or dedicated dev boxes)
+ */
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-	createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition,
-	createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition, type ExtensionFactory, type ToolDefinition,
+	createBashToolDefinition, createCodingTools, createEditToolDefinition, createFindToolDefinition,
+	createGrepToolDefinition, createLsToolDefinition, createReadOnlyTools, createReadToolDefinition,
+	createWriteToolDefinition, type ExtensionFactory, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { findFdBinary, findRgBinary } from "./preflight.ts";
 import { isInside } from "./state.ts";
 import { HISTORY_SKILL_DIR, PROLONG_HISTORY_PATH, prolongLogPath } from "./prolong.ts";
 
 export const SANDBOX_TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"] as const;
 export const HISTORY_PATH = "/harness-history";
+
 export interface SandboxOptions {
+	/** `"bwrap"` (default, hardened Linux bubblewrap) or `"none"` (explicit `--no-sandbox` host execution). */
+	mode?: "bwrap" | "none";
 	/** Explicit operator opt-in. Host networking grants unrestricted host network access; the default has no network. */
 	network?: "none" | "host";
 	/** Trusted check files: mounted read-only for checks, never for agent tools. */
@@ -29,22 +39,32 @@ export class ToolSandbox {
 	readonly workspace: string;
 	readonly stateDir: string;
 	readonly options: SandboxOptions;
+	readonly mode: "bwrap" | "none";
 	private readonly root = dirname(dirname(fileURLToPath(import.meta.url)));
 	private readonly active = new Set<ReturnType<typeof spawn>>();
 	private ready = false;
 	readonly scratch: string;
 	private readonly ownsScratch: boolean;
 	private mutations: Promise<unknown> = Promise.resolve();
+	private hostTools?: Map<string, ReturnType<typeof createCodingTools>[number]>;
+	private fdBinary?: string;
+	private rgBinary?: string;
 
 	constructor(workspace: string, stateDir: string, options: SandboxOptions = {}) {
-		if (process.platform !== "linux") throw new Error("The hardened harness requires Linux with bubblewrap.");
+		this.mode = options.mode ?? "bwrap";
+		if (this.mode === "bwrap" && process.platform !== "linux") {
+			throw new Error("Sandboxed mode requires Linux with bubblewrap. Run on Linux, or pass --no-sandbox to run tools directly on the host.");
+		}
 		this.workspace = realpathSync(workspace);
 		this.stateDir = realpathSync(stateDir);
 		this.options = { ...options };
 		if (options.network && options.network !== "none" && options.network !== "host") throw new Error("Invalid sandbox network policy");
 		for (const protectedPath of [this.stateDir, this.root, "/usr", "/etc", "/opt/arka"]) {
-			if (isInside(this.workspace, protectedPath) || isInside(protectedPath, this.workspace)) {
-				throw new Error(`Workspace overlaps protected path: ${protectedPath}`);
+			if (existsSync(protectedPath)) {
+				const canonical = realpathSync(protectedPath);
+				if (isInside(this.workspace, canonical) || isInside(canonical, this.workspace)) {
+					throw new Error(`Workspace overlaps protected path: ${protectedPath}`);
+				}
 			}
 		}
 		for (const key of ["graderDir", "skillsDir"] as const) {
@@ -60,9 +80,36 @@ export class ToolSandbox {
 		this.ownsScratch = !options.scratchDir;
 		this.scratch = options.scratchDir ? realpathSync(options.scratchDir) : mkdtempSync(join(this.stateDir, "tool-tmp-"));
 		if (!isInside(this.stateDir, this.scratch)) throw new Error("scratchDir must be inside the harness state");
+		if (this.mode === "bwrap") {
+			this.fdBinary = findFdBinary();
+			this.rgBinary = findRgBinary();
+		} else {
+			this.hostTools = new Map(
+				[...createCodingTools(this.workspace), ...createReadOnlyTools(this.workspace)].map((tool) => [tool.name, tool]),
+			);
+		}
+	}
+
+	/** Path where agent tools can read prior Pi transcripts. */
+	get transcriptsPath(): string {
+		return this.mode === "bwrap" ? HISTORY_PATH : join(this.stateDir, "sessions");
+	}
+
+	/** Path where agent tools can read the PRO-LONG history log. */
+	get historyLogPath(): string {
+		return this.mode === "bwrap" ? `${PROLONG_HISTORY_PATH}/log.jsonl` : prolongLogPath(this.stateDir);
+	}
+
+	private hostEnv(): NodeJS.ProcessEnv {
+		const env: NodeJS.ProcessEnv = { ...process.env, ...this.options.env };
+		delete env.EXA_API_KEY;
+		delete env.ARKA_API_KEY;
+		delete env.ARKA_JUDGE_API_KEY;
+		return env;
 	}
 
 	private args(command: string[], checking = false): string[] {
+		if (!this.fdBinary) throw new Error("Missing fd binary (install fd-find or fd, e.g. sudo apt-get install -y fd-find).");
 		// No --clearenv: bwrap is spawned with exactly options.env (see launch), never the host environment.
 		const args = ["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"];
 		if (this.options.network === "host") args.push("--share-net");
@@ -81,7 +128,8 @@ export class ToolSandbox {
 		args.push("--proc", "/proc", "--dev", "/dev", "--bind", this.scratch, "/tmp", "--dir", "/tmp/home");
 		args.push("--setenv", "HOME", "/tmp/home", "--setenv", "TMPDIR", "/tmp", "--setenv", "PATH", "/opt/arka:/usr/local/bin:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8");
 		args.push("--ro-bind", realpathSync(process.execPath), "/opt/arka/node");
-		args.push("--ro-bind", "/usr/bin/fdfind", "/opt/arka/fd");
+		args.push("--ro-bind", realpathSync(this.fdBinary), "/opt/arka/fd");
+		if (this.rgBinary) args.push("--ro-bind", realpathSync(this.rgBinary), "/opt/arka/rg");
 		args.push("--ro-bind", realpathSync(join(this.root, "node_modules")), "/opt/arka/node_modules");
 		args.push("--ro-bind", join(this.root, "src", "sandbox-worker.ts"), "/opt/arka/sandbox-worker.ts");
 		args.push("--bind", this.workspace, this.workspace);
@@ -99,10 +147,14 @@ export class ToolSandbox {
 
 	private launch(command: string[], checking = false, signal?: AbortSignal) {
 		if (signal?.aborted) throw new Error("Sandbox operation aborted");
-		const child = spawn("/usr/bin/bwrap", this.args(command, checking), {
-			// The environment is passed here, not as --setenv flags, so key values never appear in `ps` output.
-			cwd: "/", env: { ...this.options.env }, stdio: ["pipe", "pipe", "pipe"], detached: true,
-		});
+		const child = this.mode === "bwrap"
+			? spawn("/usr/bin/bwrap", this.args(command, checking), {
+				// The environment is passed here, not as --setenv flags, so key values never appear in `ps` output.
+				cwd: "/", env: { ...this.options.env }, stdio: ["pipe", "pipe", "pipe"], detached: true,
+			})
+			: spawn(command[0], command.slice(1), {
+				cwd: this.workspace, env: this.hostEnv(), stdio: ["pipe", "pipe", "pipe"], detached: true,
+			});
 		this.active.add(child);
 		const abort = () => this.kill(child);
 		signal?.addEventListener("abort", abort, { once: true });
@@ -129,12 +181,21 @@ export class ToolSandbox {
 	}
 
 	async initialize(): Promise<void> {
+		if (this.mode === "none") {
+			this.ready = true;
+			return;
+		}
 		const probe = await this.command("test -d /proc/self && test -d \"$HOME\"", undefined, 10_000);
-		if (!probe.passed) throw new Error(`Sandbox startup failed; refusing to run tools: ${probe.output}`);
+		if (!probe.passed) {
+			const hint = /RTM_NEWADDR|loopback|Operation not permitted|Creating new namespace failed/i.test(probe.output)
+				? " (Ubuntu 24.04 AppArmor or container policy is blocking bwrap user namespaces; allow bwrap in AppArmor or pass --no-sandbox.)"
+				: "";
+			throw new Error(`Sandbox startup failed; refusing to run tools: ${probe.output}${hint}`);
+		}
 		this.ready = true;
 	}
 
-	/** A shell command inside the agent's own boundary, output streamed (e.g. operator `!` commands in the live Pi TUI). */
+	/** A shell command inside the agent's boundary, output streamed (e.g. operator `!` commands in the live Pi TUI). */
 	shell(command: string, onData: (data: Buffer) => void, signal?: AbortSignal, timeout = 600_000): Promise<{ exitCode: number | null }> {
 		if (!this.ready) throw new Error("Sandbox is not initialized; no host fallback is available");
 		return new Promise((resolve, reject) => {
@@ -147,7 +208,7 @@ export class ToolSandbox {
 		});
 	}
 
-	/** Check commands get their own boundary: testing agent-written code must not execute it on the host. */
+	/** Check commands run in the workspace (isolated in bubblewrap unless `--no-sandbox` was explicitly opted into). */
 	command(command: string, signal?: AbortSignal, timeout = 600_000): Promise<{ passed: boolean; output: string }> {
 		return new Promise((resolve, reject) => {
 			const child = this.launch(["/bin/sh", "-c", command], true, signal);
@@ -162,14 +223,24 @@ export class ToolSandbox {
 	}
 
 	async execute(name: string, id: string, params: unknown, signal?: AbortSignal, onUpdate?: (value: any) => void): Promise<any> {
-		// Pi's in-process mutation queue cannot coordinate separate workers. Keep file
-		// edits/writes ordered here so two concurrent edits cannot overwrite one another.
+		const dispatch = () => this.mode === "bwrap"
+			? this.executeWorker(name, id, params, signal, onUpdate)
+			: this.executeHostTool(name, id, params, signal, onUpdate);
+		// Keep file edits/writes ordered so concurrent tool calls cannot overwrite one another.
 		if (name === "write" || name === "edit") {
-			const run = this.mutations.then(() => this.executeWorker(name, id, params, signal, onUpdate));
+			const run = this.mutations.then(dispatch);
 			this.mutations = run.catch(() => {});
 			return run;
 		}
-		return this.executeWorker(name, id, params, signal, onUpdate);
+		return dispatch();
+	}
+
+	private async executeHostTool(name: string, id: string, params: unknown, signal?: AbortSignal, onUpdate?: (value: any) => void): Promise<any> {
+		if (!this.ready) throw new Error("Tool environment is not initialized");
+		if (!SANDBOX_TOOLS.includes(name as typeof SANDBOX_TOOLS[number])) throw new Error(`Unsupported tool: ${name}`);
+		const tool = this.hostTools?.get(name);
+		if (!tool) throw new Error(`Unavailable host tool: ${name}`);
+		return tool.execute(id, params as never, signal, onUpdate);
 	}
 
 	private executeWorker(name: string, id: string, params: unknown, signal?: AbortSignal, onUpdate?: (value: any) => void): Promise<any> {
@@ -208,7 +279,7 @@ export class ToolSandbox {
 		});
 	}
 
-	/** Registers the sandboxed tools; `only` limits which exist at all (the reviewer gets the read-only ones). */
+	/** Registers the tools; `only` limits which exist at all (the reviewer/judge gets the read-only ones). */
 	extension(only?: readonly (typeof SANDBOX_TOOLS[number])[]): ExtensionFactory {
 		const definitions: ToolDefinition<any, any, any>[] = [createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition,
 			createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition].map((create) => create(this.workspace))

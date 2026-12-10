@@ -11,21 +11,25 @@ import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { parse as parseYaml } from "yaml";
 import { DEFAULT_LIMITS, resolveRunLimits } from "./limits.ts";
+import { validateWorkspace } from "./preflight.ts";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 const thinkingSchema = Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)));
 const networkSchema = Type.Union([Type.Literal("none"), Type.Literal("host")]);
+const sandboxSchema = Type.Union([Type.Literal("bwrap"), Type.Literal("none")]);
 const positiveNumber = Type.Number({ exclusiveMinimum: 0 });
 const positiveInt = Type.Integer({ minimum: 1 });
 const nonEmptyString = Type.String({ minLength: 1 });
 
 const runFieldsProps = {
 	workspace: Type.Optional(nonEmptyString),
+	scratch: Type.Optional(Type.Boolean()),
 	task: Type.Optional(Type.String()),
 	task_file: Type.Optional(nonEmptyString),
 	state_dir: Type.Optional(nonEmptyString),
+	sandbox: Type.Optional(sandboxSchema),
 	sandbox_network: Type.Optional(networkSchema),
 	grader_dir: Type.Optional(nonEmptyString),
 	model: Type.Optional(nonEmptyString),
@@ -94,9 +98,11 @@ export type RawSuiteConfig = Static<typeof suiteConfigSchema>;
 /** Normalized single-run configuration, with paths resolved and env keys looked up. */
 export interface ResolvedRunConfig {
 	workspace?: string;
+	scratch?: boolean;
 	task?: string;
 	taskFile?: string;
 	stateDir?: string;
+	sandbox?: "bwrap" | "none";
 	sandboxNetwork?: "none" | "host";
 	graderDir?: string;
 	model?: string;
@@ -133,6 +139,7 @@ export interface SuiteTrialSpec {
 	/** Explicit state_dir from YAML, if any; otherwise suite assigns `<output>/trials/<id>/state`. */
 	stateDir?: string;
 	task: string;
+	sandbox: "bwrap" | "none";
 	sandboxNetwork: "none" | "host";
 	graderDir?: string;
 	model?: string;
@@ -171,6 +178,7 @@ export interface SuiteLoadOverrides {
 	concurrency?: number;
 	outputDir?: string;
 	mode?: "tmux" | "headless";
+	sandbox?: "bwrap" | "none";
 	filter?: RegExp;
 	now?: Date;
 }
@@ -229,9 +237,11 @@ function normalizeRunFields(
 
 	return {
 		workspace: resolveOptionalPath(baseDir, raw.workspace),
+		scratch: raw.scratch,
 		task,
 		taskFile,
 		stateDir: resolveOptionalPath(baseDir, raw.state_dir),
+		sandbox: raw.sandbox,
 		sandboxNetwork: raw.sandbox_network,
 		graderDir: resolveOptionalPath(baseDir, raw.grader_dir),
 		model: raw.model,
@@ -387,19 +397,16 @@ export function loadSuiteConfig(
 		if (!normalized.workspace) {
 			throw new Error(`Trial "${candidate.baseName}" is missing \`workspace\` (set it on the trial, matrix task, or defaults).`);
 		}
-		if (!statSync(normalized.workspace, { throwIfNoEntry: false })?.isDirectory()) {
-			throw new Error(`Trial "${candidate.baseName}" workspace does not exist: ${normalized.workspace}`);
-		}
+		validateWorkspace(normalized.workspace, {
+			stateDir: normalized.stateDir,
+			graderDir: normalized.graderDir,
+			skillsDir: normalized.skills,
+		});
 		if (!normalized.task?.trim()) {
 			throw new Error(`Trial "${candidate.baseName}" is missing \`task\` or \`task_file\`.`);
 		}
 		validateModelSpec("", normalized.model, normalized.baseUrl);
 		validateModelSpec("judge_", normalized.judgeModel, normalized.judgeBaseUrl);
-		for (const [label, dir] of [["grader_dir", normalized.graderDir], ["skills", normalized.skills]] as const) {
-			if (dir && !statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
-				throw new Error(`Trial "${candidate.baseName}" ${label} is not a directory: ${dir}`);
-			}
-		}
 		const limits = resolveRunLimits(DEFAULT_LIMITS, {
 			minutesPerGeneration: normalized.genMinutes !== undefined ? String(normalized.genMinutes) : undefined,
 			totalMinutes: normalized.totalMinutes !== undefined ? String(normalized.totalMinutes) : undefined,
@@ -436,6 +443,7 @@ export function loadSuiteConfig(
 				copyWorkspace: candidate.copyWorkspace,
 				stateDir: normalized.stateDir,
 				task: normalized.task,
+				sandbox: overrides.sandbox ?? normalized.sandbox ?? "bwrap",
 				sandboxNetwork: normalized.sandboxNetwork ?? "none",
 				graderDir: normalized.graderDir,
 				model: normalized.model,
@@ -477,6 +485,7 @@ export function trialToCliInvocation(
 	const flags: Record<string, string | boolean | undefined> = {
 		workspace: runtimePaths.workspace,
 		"state-dir": runtimePaths.stateDir,
+		"no-sandbox": trial.sandbox === "none",
 		"sandbox-network": trial.sandboxNetwork,
 		"grader-dir": trial.graderDir,
 		model: trial.model,

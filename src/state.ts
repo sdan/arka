@@ -1,7 +1,7 @@
 /** Host-owned lineage storage. The workspace is agent-writable; this directory is not mounted writable. */
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, ftruncateSync, mkdirSync, openSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
@@ -36,18 +36,57 @@ export function prepareStateDirectory(workspace: string, requested = workspaceSt
 	return canonical;
 }
 
-/** The parent retains the locked open-file description after flock exits. The kernel releases it on crash. */
+function isPidAlive(pid: number): boolean {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException)?.code === "EPERM";
+	}
+}
+
+/**
+ * Acquire an exclusive writer lock on `stateDir`.
+ * Uses kernel-backed `/usr/bin/flock` on Linux (released automatically by the kernel on crash);
+ * falls back to an atomic `O_EXCL` PID lockfile on macOS / platforms without `flock`.
+ */
 export function lockState(stateDir: string, busy = "This lineage already has a writer"): () => void {
 	const lock = join(stateDir, "writer.lock");
-	const fd = openSync(lock, "a+", 0o600);
-	const result = spawnSync("/usr/bin/flock", ["--exclusive", "--nonblock", "3"], { stdio: ["ignore", "ignore", "pipe", fd] });
-	if (result.error || result.status !== 0) {
-		closeSync(fd);
-		if (result.error) throw new Error("Lineage locking requires Linux flock", { cause: result.error });
-		throw new Error(`${busy}: ${stateDir}`);
+	if (existsSync("/usr/bin/flock")) {
+		const fd = openSync(lock, "a+", 0o600);
+		const result = spawnSync("/usr/bin/flock", ["--exclusive", "--nonblock", "3"], { stdio: ["ignore", "ignore", "pipe", fd] });
+		if (result.error || result.status !== 0) {
+			closeSync(fd);
+			if (result.error) throw new Error("Lineage locking requires Linux flock", { cause: result.error });
+			throw new Error(`${busy}: ${stateDir}`);
+		}
+		try { ftruncateSync(fd, 0); writeFileSync(fd, String(process.pid)); }
+		catch (error) { closeSync(fd); throw error; }
+		let released = false;
+		return () => { if (!released) { released = true; closeSync(fd); } };
 	}
-	try { ftruncateSync(fd, 0); writeFileSync(fd, String(process.pid)); }
-	catch (error) { closeSync(fd); throw error; }
-	let released = false;
-	return () => { if (!released) { released = true; closeSync(fd); } };
+
+	// Fallback for macOS / non-flock hosts: atomic O_EXCL lockfile with stale-PID recovery.
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			const fd = openSync(lock, "wx", 0o600);
+			try { writeFileSync(fd, String(process.pid)); }
+			finally { closeSync(fd); }
+			let released = false;
+			return () => {
+				if (released) return;
+				released = true;
+				try {
+					if (readFileSync(lock, "utf8").trim() === String(process.pid)) unlinkSync(lock);
+				} catch {}
+			};
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+			const holder = Number.parseInt(readFileSync(lock, "utf8").trim(), 10);
+			if (isPidAlive(holder)) throw new Error(`${busy}: ${stateDir}`);
+			try { unlinkSync(lock); } catch {}
+		}
+	}
+	throw new Error(`${busy}: ${stateDir}`);
 }

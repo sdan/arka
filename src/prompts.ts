@@ -1,7 +1,7 @@
 /** Every string the model sees from the harness. Kept in one place so prompt changes are easy to diff. */
 
 /** Appended to Pi's system prompt for each generation. */
-export function generationBrief(opts: { generation: number; minutes?: number; notebook: string; check?: string; judge?: boolean; transcriptsPath: string; interactive?: boolean }): string {
+export function generationBrief(opts: { generation: number; minutes?: number; notebook: string; check?: string; judge?: boolean; transcriptsPath: string; historyLogPath?: string; interactive?: boolean }): string {
 	// How a `done` claim is verified (harness.ts verifyDone). The interactive operator verifies by hand.
 	const verification = opts.interactive ? ""
 		: opts.check && opts.judge
@@ -26,7 +26,7 @@ You are generation ${opts.generation} in a lineage of agents working on the same
 - When the task is complete and you have verified it, call \`done\`.
 ${verification}${blocked}${opts.interactive ? "- The operator is available in this interactive session." : "- Nobody will answer your questions, so never wait for confirmation. The operator may still send you messages while you work; follow them."}
 - Harness bookkeeping is stored separately. Use the note tool to record working notes.
-${opts.interactive ? "" : "- Use the history skill to recover earlier decisions or results from /arka/history/log.jsonl when the notebook or current context lacks a needed detail.\n"}
+${opts.interactive ? "" : `- Use the history skill to recover earlier decisions or results from ${opts.historyLogPath ?? "/arka/history/log.jsonl"} when the notebook or current context lacks a needed detail.\n`}
 
 ## Notebook from previous generations
 

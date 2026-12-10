@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { Container, Editor, Input, ProcessTerminal, SelectList, Text, TuiMainScreen, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type Focusable, type SelectItem, type Terminal } from "@earendil-works/pi-tui";
 import { DEFAULT_LIMITS, resolveRunLimits } from "./limits.ts";
 import { getExaApiKey } from "./credentials.ts";
+import { listKnownModels, type ModelOption } from "./model.ts";
+import { assertLaunchReady, createScratchWorkspace, validateWorkspace } from "./preflight.ts";
 import { applyRunPreset, listRecentPresets, listRunPresets, presetMatchesDraft, recordRecentPreset, saveRunPreset, type RunPreset } from "./presets.ts";
 import { readRunResult, type RunResult } from "./run-result.ts";
 import { attachArkaRun, captureArkaRun, foregroundArgs, launchInTmux, listArkaRuns, steerArkaRun, stopArkaRun, type ArkaRun } from "./tmux.ts";
@@ -26,6 +28,9 @@ export interface RunDraft {
 	stateDir: string;
 	skills: string;
 	codemode: boolean;
+	judgeModel?: string;
+	vision?: boolean;
+	sandbox?: "bwrap" | "none";
 }
 
 export function createRunDraft(workspace: string = process.cwd()): RunDraft {
@@ -39,6 +44,7 @@ export function createRunDraft(workspace: string = process.cwd()): RunDraft {
 
 const THINKING = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const networkLabel = (value: RunDraft["network"]) => value === "host" ? "Host (Internet + LAN + localhost)" : "None (offline tools)";
+const sandboxLabel = (value?: RunDraft["sandbox"]) => value === "none" ? "Host (--no-sandbox)" : "Bubblewrap (Linux)";
 const directory = (path: string, label: string) => {
 	if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${label} is not a directory: ${path}`);
 };
@@ -49,6 +55,14 @@ export function buildTuiLaunch(draft: RunDraft, env: NodeJS.ProcessEnv = process
 	if (!draft.task.trim()) throw new Error("Enter a task before starting.");
 	const workspace = resolve(draft.workspace.trim());
 	directory(workspace, "Workspace");
+	for (const [label, path] of [["Check directory", draft.graderDir], ["Skills directory", draft.skills]]) {
+		if (path.trim()) directory(resolve(path.trim()), label);
+	}
+	validateWorkspace(workspace, {
+		stateDir: draft.stateDir.trim() ? resolve(draft.stateDir.trim()) : undefined,
+		graderDir: draft.graderDir.trim() ? resolve(draft.graderDir.trim()) : undefined,
+		skillsDir: draft.skills.trim() ? resolve(draft.skills.trim()) : undefined,
+	});
 	resolveRunLimits(DEFAULT_LIMITS, {
 		minutesPerGeneration: draft.minutesPerGeneration, maxGenerations: draft.maxGenerations, totalMinutes: draft.totalMinutes,
 	});
@@ -57,16 +71,17 @@ export function buildTuiLaunch(draft: RunDraft, env: NodeJS.ProcessEnv = process
 	if (draft.context.trim() && (!Number.isSafeInteger(Number(draft.context)) || Number(draft.context) <= 0)) throw new Error("Context size must be a positive integer.");
 	if (draft.baseUrl.trim() && !draft.model.trim()) throw new Error("A custom server needs a model name.");
 	if (!draft.baseUrl.trim() && draft.model.trim() && !draft.model.includes("/")) throw new Error("Use provider/model, or specify a custom server URL.");
-	for (const [label, path] of [["Check directory", draft.graderDir], ["Skills directory", draft.skills]]) {
-		if (path.trim()) directory(resolve(path.trim()), label);
-	}
+	if (draft.judgeModel?.trim() && !draft.judgeModel.trim().includes("/")) throw new Error("Judge model must be provider/id.");
 	const flags: Record<string, string | boolean> = {
 		workspace,
 		"gen-minutes": draft.minutesPerGeneration, "max-generations": draft.maxGenerations, "total-minutes": draft.totalMinutes,
 		"sandbox-network": draft.network, "web-search": draft.webSearch, codemode: draft.codemode, check: draft.check,
+		...(draft.vision ? { vision: true } : {}),
+		...(draft.sandbox === "none" ? { "no-sandbox": true } : {}),
 	};
 	for (const [key, value] of [
-		["model", draft.model], ["thinking", draft.thinking], ["grader-dir", draft.graderDir], ["base-url", draft.baseUrl],
+		["model", draft.model], ["thinking", draft.thinking], ["judge-model", draft.judgeModel ?? ""],
+		["grader-dir", draft.graderDir], ["base-url", draft.baseUrl],
 		["context", draft.context], ["state-dir", draft.stateDir], ["skills", draft.skills],
 	]) if (value.trim()) flags[key] = value.trim();
 	return {
@@ -82,6 +97,9 @@ export interface TuiServices {
 	stop(run: ArkaRun): void | Promise<void>;
 	steer(run: ArkaRun, message: string): void | Promise<void>;
 	capture(run: ArkaRun): string;
+	preflight(draft: RunDraft): void;
+	listModels(): Promise<ModelOption[]>;
+	createScratch(): string;
 }
 
 export interface ArkaTuiOptions {
@@ -95,7 +113,25 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 	const terminal = options.terminal ?? new ProcessTerminal();
 	const tui = new TuiMainScreen(terminal);
 	const root = new Container();
-	const services: TuiServices = { launch: launchInTmux, list: listArkaRuns, attach: attachArkaRun, stop: stopArkaRun, steer: steerArkaRun, capture: captureArkaRun, ...options.services };
+	const defaultPreflight = (current: RunDraft) => {
+		if (options.services?.launch) return; // mocked launch in UI tests
+		assertLaunchReady({
+			workspace: resolve(current.workspace.trim()),
+			stateDir: current.stateDir.trim() ? resolve(current.stateDir.trim()) : undefined,
+			graderDir: current.graderDir.trim() ? resolve(current.graderDir.trim()) : undefined,
+			skillsDir: current.skills.trim() ? resolve(current.skills.trim()) : undefined,
+			sandbox: current.sandbox !== "none",
+			needsTmux: true,
+			network: current.network,
+			model: current.model.trim() || undefined,
+			baseUrl: current.baseUrl.trim() || undefined,
+		});
+	};
+	const services: TuiServices = {
+		launch: launchInTmux, list: listArkaRuns, attach: attachArkaRun, stop: stopArkaRun, steer: steerArkaRun, capture: captureArkaRun,
+		preflight: defaultPreflight, listModels: listKnownModels, createScratch: () => createScratchWorkspace(),
+		...options.services,
+	};
 	const style = (code: string) => (text: string) => process.env.NO_COLOR ? text : `\x1b[${code}m${text}\x1b[0m`;
 	const color = {
 		title: style("1;38;5;183"), accent: style("38;5;117"), selected: style("1;38;5;117"), metric: style("38;5;222"),
@@ -205,21 +241,60 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			return list;
 		};
 		const menu = (title: string, actions: Action[], back: () => void) => screen(title, actionList(actions, back));
-		type TextField = Exclude<keyof RunDraft, "network" | "webSearch" | "codemode">;
+		type TextField = Exclude<keyof RunDraft, "network" | "webSearch" | "codemode" | "vision" | "sandbox">;
 		const edit = (field: TextField, title: string, back: () => void, hint = "Enter save · Esc cancel · Ctrl-C exit UI") => {
 			const input = new Input({ prompt: color.selected("› ") });
-			input.setValue(draft[field]);
+			input.setValue(draft[field] ?? "");
 			input.handleInput("\x05"); // Cursor at the end of the existing value.
 			input.onSubmit = (value) => { draft[field] = value; notice = ""; back(); };
 			input.onEscape = back;
 			screen(title, frameInput(input, title), hint);
 			tui.setFocus(input);
 		};
-		const summary = (value: string, fallback = "Not set") => value.replace(/\s+/g, " ").trim() || fallback;
+		const workspaceError = (path: string): string | undefined => {
+			try { validateWorkspace(path, { stateDir: draft.stateDir.trim() || undefined }); return undefined; }
+			catch (error) { return errorText(error); }
+		};
+		const useScratch = (back: () => void, thenLaunch = false) => {
+			try {
+				draft.workspace = services.createScratch();
+				notice = color.success(`Created scratch workspace: ${draft.workspace}`);
+				if (thenLaunch) startRun(back);
+				else back();
+			} catch (error) { notice = color.error(errorText(error)); back(); }
+		};
+		const chooseModel = (field: "model" | "judgeModel", title: string, back: () => void) => {
+			screen(title, new Text(color.muted("Loading Pi models…"), 1, 0), "Esc cancel");
+			void services.listModels().then((models) => {
+				if (finished) return;
+				const clearLabel = field === "judgeModel" ? "Same as worker (clear)" : "Pi default (clear)";
+				const actions: Action[] = [
+					item("Type custom provider/id…", () => edit(field, title, back, "Enter save · Esc cancel · Use provider/id or served name with --base-url"), "Enter manually"),
+					item(clearLabel, () => { draft[field] = ""; notice = ""; back(); }),
+					...models.map((m) => {
+						const tags = [m.configured ? "ready" : "needs auth", m.vision ? "vision" : undefined, m.reasoning ? "reasoning" : undefined].filter(Boolean).join(" · ");
+						return item(m.configured ? m.ref : color.muted(m.ref), () => {
+							draft[field] = m.ref; notice = ""; back();
+						}, tags);
+					}),
+					item("Back", back),
+				];
+				menu(title, actions, back);
+			}, (error) => {
+				if (finished) return;
+				notice = color.warning(`Could not list models (${errorText(error)}); enter manually.`);
+				edit(field, title, back, "Enter save · Esc cancel");
+			});
+		};
+		const summary = (value: string | undefined, fallback = "Not set") => (value ?? "").replace(/\s+/g, " ").trim() || fallback;
 		const presetLabel = () => selectedPreset && presetMatchesDraft({ draft, preset: selectedPreset }) ? selectedPreset.name : "Custom";
 		function selectDefaultPreset() {
 			try { selectedPreset = listRunPresets().find((preset) => preset.kind === "builtin" && presetMatchesDraft({ draft, preset })); }
 			catch (error) { selectedPreset = undefined; notice = color.error(errorText(error)); }
+			const badWs = workspaceError(draft.workspace);
+			if (badWs && !notice) {
+				notice = color.warning(`${badWs} Use /scratch to create one or /workspace to choose a folder.`);
+			}
 		}
 
 		const commands: { name: string; description: string; run: () => void }[] = [
@@ -227,6 +302,8 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			{ name: "preset", description: "Load a run configuration", run: () => choosePreset(home) },
 			{ name: "settings", description: "Change model, time limits, and tools", run: form },
 			{ name: "runs", description: "Watch runs and read their results", run: runs },
+			{ name: "model", description: "Pick the model from Pi's registry", run: () => chooseModel("model", "Model", home) },
+			{ name: "scratch", description: "Create a fresh scratch workspace in ~/arka-work", run: () => useScratch(home) },
 			{ name: "save", description: "Save this configuration as a preset", run: () => savePreset(home) },
 			{ name: "start", description: "Run the last task again", run: () => startRun(home) },
 			{ name: "help", description: "Show all commands", run: () => menu("Commands", commands.map((command) => item(`/${command.name}`, command.run, command.description)), home) },
@@ -271,11 +348,12 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 			const content = new Container();
 			content.addChild(new Text(`${color.title("Arka")}  ${color.muted("autonomous agent harness")}`, 1, 1));
 			content.addChild(divider("Next run"));
-			content.addChild(new Text(`${color.muted("Workspace")} ${color.accent(summary(draft.workspace))}    ${color.muted("Preset")} ${color.metric(presetLabel())}`, 1, 0));
+			const wsInvalid = Boolean(workspaceError(draft.workspace));
+			content.addChild(new Text(`${color.muted("Workspace")} ${(wsInvalid ? color.warning : color.accent)(summary(draft.workspace))}    ${color.muted("Preset")} ${color.metric(presetLabel())}`, 1, 0));
 			content.addChild(new Text(`${color.muted("Sessions")} ${color.metric(`${draft.maxGenerations} × ${draft.minutesPerGeneration} min`)}    ${color.muted("Budget")} ${color.metric(`${draft.totalMinutes} min`)}`, 1, 0));
-			content.addChild(new Text(`${color.muted("Network")} ${networkStatus()}`, 1, 0));
+			content.addChild(new Text(`${color.muted("Network")} ${networkStatus()}${draft.sandbox === "none" ? `  ${color.muted("· Sandbox")} ${color.warning("Off (--no-sandbox)")}` : ""}`, 1, 0));
 			content.addChild(new Text(`${color.muted("Advanced web search")} ${draft.webSearch ? color.success("On") : color.muted("Off")}  ${color.muted("· Codemode")} ${draft.codemode ? color.success("On") : color.muted("Off")}  ${color.muted("· Check")} ${draft.check.trim() ? color.success("On") : color.muted("None")}`, 1, 0));
-			content.addChild(new Text(`${color.muted("Model")} ${summary(draft.model, "Pi default")}  ${color.muted("· Thinking")} ${color.metric(summary(draft.thinking, "Pi default"))}`, 1, 0));
+			content.addChild(new Text(`${color.muted("Model")} ${summary(draft.model, "Pi default")}  ${color.muted("· Thinking")} ${color.metric(summary(draft.thinking, "Pi default"))}${draft.judgeModel?.trim() ? `  ${color.muted("· Judge")} ${summary(draft.judgeModel)}` : ""}`, 1, 0));
 			if (notice) content.addChild(new Text(notice, 1, 1));
 			const footer = new Container();
 			footer.addChild(new Text(color.accent("Task for a new run"), 1, 0));
@@ -341,8 +419,20 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 		}
 
 		function startRun(back: () => void) {
+			const badWs = workspaceError(draft.workspace);
+			if (badWs) {
+				notice = color.warning(badWs);
+				menu("Choose a workspace", [
+					item(color.success("Use scratch workspace & start"), () => useScratch(back, true), "Creates a fresh folder in ~/arka-work/"),
+					item("Enter workspace path…", () => edit("workspace", "Workspace directory", back), "Choose an existing project directory"),
+					item("Back", back),
+				], back);
+				return;
+			}
 			try {
-				const name = services.launch(buildTuiLaunch(draft));
+				const launch = buildTuiLaunch(draft);
+				services.preflight(draft);
+				const name = services.launch(launch);
 				// Offered later under /preset → Recent. A convenience, so failing to save it never affects the run.
 				try { recordRecentPreset({ draft }); } catch {}
 				notice = color.success(`Created ${name}. Open it to inspect progress or startup errors.`); runs();
@@ -370,17 +460,22 @@ export async function openArkaTui(options: ArkaTuiOptions = {}): Promise<void> {
 
 		function advanced() {
 			const fields: [TextField, string, string?][] = [
-				["model", "Model", "Pi default"], ["thinking", "Thinking", "Pi default"], ["check", "Success check command", "None"],
-				["graderDir", "Check directory", "None"], ["baseUrl", "Custom server URL", "None"], ["context", "Custom server context size", "131072"],
+				["model", "Model", "Pi default"], ["thinking", "Thinking", "Pi default"], ["judgeModel", "Judge model", "Same as worker"],
+				["check", "Success check command", "None"], ["graderDir", "Check directory", "None"],
+				["baseUrl", "Custom server URL", "None"], ["context", "Custom server context size", "131072"],
 				["stateDir", "State directory", "Workspace default"], ["skills", "Extra skills directory", "Built-in PRO-LONG only"],
 			];
 			menu("Advanced settings", [...fields.map(([key, label, fallback]) => item(label, () => {
-				if (key === "thinking") {
+				if (key === "model" || key === "judgeModel") {
+					chooseModel(key, label, advanced);
+				} else if (key === "thinking") {
 					menu("Thinking level", THINKING.map((level) => item(level || "Pi default", () => {
 						draft.thinking = level; notice = ""; advanced();
 					})), advanced);
 				} else edit(key, label, advanced, "Enter save · Esc cancel · Optional values may be blank");
 			}, summary(draft[key], fallback))),
+				item("Custom server vision", () => { draft.vision = !draft.vision; notice = ""; advanced(); }, draft.vision ? "On" : "Off"),
+				item("Sandbox", () => { draft.sandbox = draft.sandbox === "none" ? "bwrap" : "none"; notice = ""; advanced(); }, draft.sandbox === "none" ? color.warning(sandboxLabel("none")) : sandboxLabel("bwrap")),
 				item("Codemode", () => { draft.codemode = !draft.codemode; notice = ""; advanced(); }, draft.codemode ? "On" : "Off"),
 				item("Back", form),
 			], form);

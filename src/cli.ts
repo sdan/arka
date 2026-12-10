@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Command-line entry point: parse flags, resolve the model, run the lineage, print the outcome. */
+/** Command-line entry point: parse flags, check prerequisites, resolve the model, run the lineage, print the outcome. */
 import { readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,15 @@ import { loadRunConfig, loadSuiteConfig, THINKING_LEVELS, type ThinkingLevel } f
 import { type HarnessConfig, runHarness } from "./harness.ts";
 import { DEFAULT_LIMITS, resolveRunLimits } from "./limits.ts";
 import { resolveModels } from "./model.ts";
+import {
+	assertLaunchReady,
+	checkDefaultModelConfigured,
+	checkPrerequisites,
+	createScratchWorkspace,
+	formatDoctorReport,
+	formatPreflightFailures,
+	validateWorkspace,
+} from "./preflight.ts";
 import { regenerateReportFromDir } from "./report.ts";
 import { runSuite } from "./suite.ts";
 import { workspaceStateDir } from "./state.ts";
@@ -21,8 +30,10 @@ const USAGE = `arka: agent harness for Pi (timed agent generations with notebook
 
 usage: arka                              open the dashboard
        arka ui                           open the dashboard explicitly
+       arka doctor                       check prerequisites (bubblewrap, fd, rg, tmux, model, workspace)
        arka "<task>"                     run in the current directory
        arka -w DIR "<task>"              run in DIR
+       arka --scratch "<task>"           create a fresh scratch workspace in ~/arka-work and run there
        arka --task-file TASK.md          run a task from a file
        arka --config run.yaml            run from a YAML config (CLI flags override YAML)
        arka suite experiment.yaml        run a YAML experiment suite (results.jsonl + summary.md + report.html)
@@ -35,7 +46,10 @@ Runs start detached in a new tmux session; Arka prints the command to attach.
       --task TEXT          explicit task text (also accepted as a quoted argument)
       --task-file FILE     read the task from a file
   -w, --workspace DIR      shared workspace for every generation, edited in place (default: cwd)
+      --scratch            create a fresh workspace directory under ~/arka-work/
       --state-dir DIR      host-owned lineage directory (default: ~/.local/state/arka/workspaces/...)
+      --no-sandbox         run agent tools and checks directly on the host without bubblewrap
+                           (enables macOS and container runs; disables OS tool isolation)
       --sandbox-network MODE  none (default) or host (explicit unrestricted network access)
       --grader-dir DIR     trusted check files, mounted read-only for checks only
   -m, --model ID           provider/id from Pi's registry, or the served name with --base-url
@@ -70,7 +84,7 @@ Suite options (with \`arka suite experiment.yaml\`):
       --filter REGEX       only run trials whose ID or name matches REGEX
       --dry-run            validate and print expanded trials without launching
 
-Tools require Linux bubblewrap; sandbox setup failures stop the run. Host credentials are not inherited.
+Default sandboxed runs require Linux bubblewrap; pass --no-sandbox for macOS or containers.
 State lives outside the workspace. Re-running the same workspace continues its lineage.`;
 
 const { values: flags, positionals } = parseArgs({
@@ -78,9 +92,11 @@ const { values: flags, positionals } = parseArgs({
 	options: {
 		config: { type: "string" },
 		workspace: { type: "string", short: "w" },
+		scratch: { type: "boolean" },
 		foreground: { type: "boolean" },
 		task: { type: "string" },
 		"state-dir": { type: "string" },
+		"no-sandbox": { type: "boolean" },
 		"sandbox-network": { type: "string" },
 		"grader-dir": { type: "string" },
 		model: { type: "string", short: "m" },
@@ -119,11 +135,44 @@ if (flags.help) {
 	process.exit(0);
 }
 
+// Subcommand: `arka doctor`
+if (positionals.length === 1 && positionals[0] === "doctor" && flags.task === undefined && !flags["task-file"] && !flags.config) {
+	const network = (flags["sandbox-network"] ?? "none") as "none" | "host";
+	if (network !== "none" && network !== "host") throw new Error("--sandbox-network must be none or host");
+	const checks = [
+		...checkPrerequisites({
+			sandbox: !flags["no-sandbox"],
+			needsTmux: !flags.foreground,
+			network,
+			probeBwrap: true,
+		}),
+		checkDefaultModelConfigured({ model: flags.model, baseUrl: flags["base-url"] }),
+	];
+	const targetWs = flags.workspace ? resolve(flags.workspace) : resolve(process.cwd());
+	try {
+		const validated = validateWorkspace(targetWs, {
+			stateDir: flags["state-dir"] ? resolve(flags["state-dir"]) : undefined,
+			graderDir: flags["grader-dir"] ? resolve(flags["grader-dir"]) : undefined,
+			skillsDir: flags.skills ? resolve(flags.skills) : undefined,
+		});
+		checks.push({ name: "workspace", ok: true, detail: validated.workspace });
+	} catch (error) {
+		checks.push({
+			name: "workspace",
+			ok: false,
+			detail: error instanceof Error ? error.message : String(error),
+			fix: "Run from a project subfolder, pass -w DIR, or use --scratch.",
+		});
+	}
+	console.log(formatDoctorReport(checks));
+	process.exit(checks.every((c) => c.ok) ? 0 : 1);
+}
+
 // Subcommand: `arka suite <experiment.yaml>`
 if (positionals[0] === "suite" && flags.task === undefined && !flags["task-file"] && !flags.config) {
 	const suiteFile = positionals[1];
 	if (!suiteFile) {
-		console.error("usage: arka suite <experiment.yaml> [--concurrency N] [--output DIR] [--foreground] [--filter REGEX] [--dry-run]");
+		console.error("usage: arka suite <experiment.yaml> [--concurrency N] [--output DIR] [--foreground] [--no-sandbox] [--filter REGEX] [--dry-run]");
 		process.exit(2);
 	}
 	const concurrency = flags.concurrency !== undefined ? Number(flags.concurrency) : undefined;
@@ -135,6 +184,7 @@ if (positionals[0] === "suite" && flags.task === undefined && !flags["task-file"
 		concurrency,
 		outputDir: flags.output,
 		mode: flags.foreground ? "headless" : undefined,
+		sandbox: flags["no-sandbox"] ? "none" : undefined,
 		filter,
 	});
 	if (flags["dry-run"]) {
@@ -143,9 +193,23 @@ if (positionals[0] === "suite" && flags.task === undefined && !flags["task-file"
 		for (const trial of suite.trials) {
 			const judge = trial.judgeModel ? ` judge=${trial.judgeModel}` : trial.judgePrompt ? " judge=rubric" : "";
 			const check = trial.check ? ` check=${JSON.stringify(trial.check)}` : "";
-			console.log(`  - ${trial.id}: model=${trial.model ?? "(default)"}${judge}${check} workspace=${trial.workspace}${trial.copyWorkspace ? " (copy)" : " (in-place)"}`);
+			const sandboxTag = trial.sandbox === "none" ? " sandbox=none" : "";
+			console.log(`  - ${trial.id}: model=${trial.model ?? "(default)"}${judge}${check}${sandboxTag} workspace=${trial.workspace}${trial.copyWorkspace ? " (copy)" : " (in-place)"}`);
 		}
 		process.exit(0);
+	}
+	const needsSandbox = suite.trials.some((t) => t.sandbox !== "none");
+	const prereqs = checkPrerequisites({
+		sandbox: needsSandbox,
+		needsTmux: suite.mode === "tmux",
+		network: suite.trials.some((t) => t.sandboxNetwork === "host") ? "host" : "none",
+		probeBwrap: needsSandbox,
+	});
+	if (suite.trials.some((t) => !t.model && !t.baseUrl)) {
+		prereqs.push(checkDefaultModelConfigured({}));
+	}
+	if (prereqs.some((c) => !c.ok)) {
+		throw new Error(formatPreflightFailures(prereqs));
 	}
 	const suiteAbort = new AbortController();
 	const onSuiteSignal = () => {
@@ -184,12 +248,15 @@ const explicitUi = positionals.length === 1 && positionals[0] === "ui" && flags.
 if (explicitUi || (process.argv.length === 2 && process.stdin.isTTY && process.stdout.isTTY)) {
 	if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Arka's dashboard needs a terminal. Pass a task for command-line runs.");
 	const { openArkaTui } = await import("./tui.ts");
-	await openArkaTui({ workspace: flags.workspace ? resolve(flags.workspace) : undefined });
+	const ws = flags.scratch ? createScratchWorkspace() : (flags.workspace ? resolve(flags.workspace) : undefined);
+	await openArkaTui({ workspace: ws });
 	process.exit(0);
 }
 
 const fileCfg = flags.config ? loadRunConfig(flags.config) : undefined;
 const foreground = flags.foreground ?? fileCfg?.foreground ?? false;
+const noSandbox = flags["no-sandbox"] ?? (fileCfg?.sandbox === "none");
+const useScratch = Boolean(flags.scratch ?? fileCfg?.scratch);
 
 let task = flags.task
 	?? (flags["task-file"] ? readFileSync(flags["task-file"], "utf8") : undefined)
@@ -226,8 +293,7 @@ const limits = resolveRunLimits(DEFAULT_LIMITS, {
 });
 const checkCommand = flags.check ?? fileCfg?.check;
 const graderDir = flags["grader-dir"] ? resolve(flags["grader-dir"]) : fileCfg?.graderDir;
-const workspace = flags.workspace ? resolve(flags.workspace) : (fileCfg?.workspace ?? resolve(process.cwd()));
-if (!statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`Workspace does not exist: ${workspace}`);
+const explicitStateDir = flags["state-dir"] ? resolve(flags["state-dir"]) : fileCfg?.stateDir;
 const network = flags["sandbox-network"] ?? fileCfg?.sandboxNetwork ?? "none";
 if (network !== "none" && network !== "host") throw new Error("--sandbox-network must be none or host");
 
@@ -247,10 +313,30 @@ const judgeVision = flags["judge-vision"] ?? fileCfg?.judgeVision ?? false;
 const judgePrompt = flags["judge-prompt"]
 	?? (flags["judge-prompt-file"] ? readFileSync(flags["judge-prompt-file"], "utf8") : undefined)
 	?? fileCfg?.judgePrompt;
-const explicitStateDir = flags["state-dir"] ? resolve(flags["state-dir"]) : fileCfg?.stateDir;
 
 const apiKey = flags["api-key"] ?? fileCfg?.apiKey ?? process.env.ARKA_API_KEY;
 const judgeApiKey = flags["judge-api-key"] ?? fileCfg?.judgeApiKey ?? process.env.ARKA_JUDGE_API_KEY;
+
+if (useScratch && (flags.workspace || fileCfg?.workspace)) {
+	throw new Error("Pass either --workspace or --scratch, not both.");
+}
+const workspace = useScratch
+	? createScratchWorkspace()
+	: flags.workspace ? resolve(flags.workspace) : (fileCfg?.workspace ?? resolve(process.cwd()));
+
+// Check workspace safety, platform, bwrap/fd/rg/flock/tmux, and default model BEFORE spawning tmux or locking state.
+assertLaunchReady({
+	workspace,
+	stateDir: explicitStateDir,
+	graderDir,
+	skillsDir,
+	sandbox: !noSandbox,
+	needsTmux: !foreground,
+	network,
+	model: modelName,
+	baseUrl,
+	probeBwrap: !foreground && !noSandbox,
+});
 
 if (!foreground) {
 	const launchEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -259,6 +345,7 @@ if (!foreground) {
 	const mergedFlags: Record<string, string | boolean | undefined> = {
 		workspace,
 		"state-dir": explicitStateDir,
+		"no-sandbox": noSandbox,
 		"sandbox-network": network,
 		"grader-dir": graderDir,
 		model: modelName,
@@ -347,7 +434,7 @@ const config: HarnessConfig = {
 	task,
 	workspace,
 	stateDir,
-	sandbox: { network, graderDir, env: agentEnv },
+	sandbox: { mode: noSandbox ? "none" : "bwrap", network, graderDir, env: agentEnv },
 	...resolvedModels,
 	thinkingLevel: thinking,
 	judgeThinkingLevel: judgeThinking,

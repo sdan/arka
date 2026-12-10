@@ -2,7 +2,7 @@
 
 Run `arka` or `arka ui` to open the terminal dashboard. Its settings apply to the next run. Command-line runs remain available, and `arka --help` lists their flags.
 
-Choose the workspace and settings, then type a task and press Enter to launch it in a new tmux session. `/workspace` sets the target directory (default: current directory), `/preset` loads a configuration, `/save` saves the current configuration under a name, `/settings` edits the next run, `/runs` shows live output and watch/stop controls, and `/quit` closes the dashboard. `/start` runs the last task again.
+Choose the workspace and settings, then type a task and press Enter to launch it in a new tmux session. `/workspace` sets the target directory (default: current directory), `/scratch` creates a fresh workspace in `~/arka-work`, `/model` picks a model from Pi's registry, `/preset` loads a configuration, `/save` saves the current configuration under a name, `/settings` edits the next run, `/runs` shows live output and watch/stop controls, and `/quit` closes the dashboard. `/start` runs the last task again.
 
 Type `/` for command suggestions with descriptions. Use Up/Down to select, Tab to complete without executing, Enter to open, or Escape to dismiss. Alt+Enter inserts a newline. Up/Down recall submitted tasks while the dashboard stays open; launch failures leave the task in the editor.
 
@@ -42,10 +42,13 @@ arka -w ~/my-project --sandbox-network host "Fetch the latest spec and update th
 
 | Setting | Flag or input | Default / meaning |
 |---|---|---|
+| Diagnostics | `arka doctor` | Check platform, `bwrap` namespace probe, `fd`/`fdfind`, `rg`, `flock`, `tmux`, default model, and workspace safety. |
 | YAML run config | `--config FILE` | Load run settings from YAML (paths resolve relative to the YAML file; CLI flags override YAML). |
-| Experiment suite | `arka suite FILE` | Run a YAML batch/matrix of trials (`--concurrency`, `--output`, `--foreground`, `--filter`, `--dry-run`) and write `results.jsonl`, `summary.md`, `report.html`. |
+| Experiment suite | `arka suite FILE` | Run a YAML batch/matrix of trials (`--concurrency`, `--output`, `--foreground`, `--no-sandbox`, `--filter`, `--dry-run`) and write `results.jsonl`, `summary.md`, `report.html`. |
 | Regenerate report | `arka report DIR` | Regenerate `summary.md` and `report.html` for a suite output directory or single run `stateDir`. |
-| Workspace | `--workspace DIR`, `-w DIR` | Shared workspace edited in place across generations. Current directory by default. |
+| Workspace | `--workspace DIR`, `-w DIR` | Shared workspace edited in place across generations. Current directory by default (refuses `$HOME`, `/`, Arka's dir, and state overlaps). |
+| Scratch workspace | `--scratch` | Create and use a fresh workspace directory under `~/arka-work/`. |
+| Host execution opt-out | `--no-sandbox` | Run Pi's tools and checks directly on the host without `bubblewrap` (enables macOS and container runs; disables OS tool isolation). |
 | Task | Quoted argument or `--task TEXT` | Required to run. The dashboard lets you enter it. |
 | Task from a file | `--task-file FILE` | Read the task from this file. |
 | Launch mode | `--foreground` | Otherwise start a detached tmux session. Foreground returns the run's final exit code; detached launch reports whether tmux was created. |

@@ -24,7 +24,8 @@ CLI → resolve workspace, limits, model, and operator policy
 
 | Module | Responsibility |
 |---|---|
-| `src/cli.ts` | Parse operator flags, `--config` YAML, `suite`, `report`, and task; choose workspace, external state, network policy, judge, and grader directory. |
+| `src/cli.ts` | Parse operator flags, `doctor`, `--config` YAML, `suite`, `report`, and task; run upfront preflight before launching tmux. |
+| `src/preflight.ts` | Shared workspace safety checks, scratch workspace creation, `fd`/`fdfind` + `rg` + `bwrap` namespace probing, default-model check, and `arka doctor`. |
 | `src/config.ts` | TypeBox-validated YAML loader for single runs (`--config`) and matrix/batch experiment suites (`arka suite`). |
 | `src/suite.ts` | Bounded-concurrency suite orchestrator with workspace copy isolation, tmux or headless execution, and graceful abort. |
 | `src/report.ts` | Token/cost extractor from Pi session logs plus `results.jsonl`, `summary.md`, and self-contained HTML-escaped `report.html` writer. |
@@ -50,7 +51,7 @@ CLI → resolve workspace, limits, model, and operator policy
 
 ## Headless isolation
 
-The CLI requires Linux, `bubblewrap`, `fd-find`, and `ripgrep`. It reuses Pi's native implementations of **read, write, edit, bash, grep, find, and ls** inside a restricted worker. There is no local-tool fallback when setup or a worker fails. File writes and edits are queued by the parent so separate workers do not lose Pi's mutation ordering.
+The default sandboxed CLI requires Linux, `bubblewrap`, `fd-find` (or `fd`), and `ripgrep`. It reuses Pi's native implementations of **read, write, edit, bash, grep, find, and ls** inside a restricted worker. There is no implicit fallback when `bubblewrap` fails; operators on macOS, containers without unprivileged user namespaces, or dedicated boxes can explicitly opt into host tool execution via `--no-sandbox` (`sandbox: none` in YAML). File writes and edits are serialized in both modes so concurrent tool calls do not overwrite one another.
 
 Each worker gets:
 

@@ -13,6 +13,9 @@ const settingsSchema = Type.Object({
 	network: Type.Union([Type.Literal("none"), Type.Literal("host")]), webSearch: Type.Boolean(),
 	model: Type.String(), thinking: Type.String(), check: Type.String(), graderDir: Type.String(),
 	baseUrl: Type.String(), context: Type.String(), stateDir: Type.String(), skills: Type.String(), codemode: Type.Boolean(),
+	judgeModel: Type.Optional(Type.String()),
+	vision: Type.Optional(Type.Boolean()),
+	sandbox: Type.Optional(Type.Union([Type.Literal("bwrap"), Type.Literal("none")])),
 }, { additionalProperties: false });
 const savedPresetSchema = Type.Object({
 	name: Type.String({ minLength: 1, maxLength: 60, pattern: "^[^\\u0000-\\u001f\\u007f]+$" }),
