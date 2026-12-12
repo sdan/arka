@@ -33,7 +33,7 @@ let gen2SawHandoff = false;
 let gen2SawBrief = false;
 const script: FauxResponseFactory = (context) => {
 	const transcript = JSON.stringify(context.messages);
-	const generation = Number(/generation (\d+) in a lineage/.exec(transcript)?.[1]);
+	const generation = Number(/# Arka: generation (\d+)/.exec(transcript)?.[1]);
 	const turnsSoFar = context.messages.filter((m) => m.role === "assistant").length;
 	const toolCall = (name: string, args: Record<string, string>) =>
 		fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
